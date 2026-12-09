@@ -1,8 +1,11 @@
 import { registerRootComponent } from 'expo';
 
-import App from './App';
+// A build made with EXPO_PUBLIC_BENCH=1 opens the benchmark screen instead of
+// the demo (see stress/bench/README.md). Expo inlines the variable at bundle
+// time, so the demo build does not ship Bench.js.
+const Root =
+  process.env.EXPO_PUBLIC_BENCH === '1'
+    ? require('./Bench').default
+    : require('./App').default;
 
-// registerRootComponent calls AppRegistry.registerComponent('main', () => App);
-// It also ensures that whether you load the app in Expo Go or in a native build,
-// the environment is set up appropriately
-registerRootComponent(App);
+registerRootComponent(Root);

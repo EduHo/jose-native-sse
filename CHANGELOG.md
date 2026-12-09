@@ -71,6 +71,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **Less JS work per event.** With `staleTimeoutMs` set, every chunk used to
+  clear and re-arm a timer (two native timer calls); it now only stamps the
+  time and the timer re-arms itself on expiry, halving the per-event cost of a
+  token stream (2.2 → 1.0 µs interpreted). The parser accumulates `data:` in a
+  string instead of an array joined per event, and parsed events reach
+  dispatch without an intermediate object: 7–25% less per event. The three
+  transports share one parser factory.
 - **Native events use typed TurboModule emitters.** The spec declares
   `onOpen`, `onChunk`, `onError` and `onClose` as codegen `EventEmitter`s; iOS
   emits through `NativeNativeSseSpecBase` (the module no longer subclasses

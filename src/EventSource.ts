@@ -15,7 +15,6 @@ import type {
   NativeChunkEvent,
   NativeCloseEvent,
   NativeErrorEvent,
-  NativeMessageEvent,
   NativeOpenEvent,
   ReconnectPolicy,
   SseConnectOptions,
@@ -332,6 +331,7 @@ export class NativeSSE {
   private _reconnectAttempts = 0;
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private _staleTimer: ReturnType<typeof setTimeout> | null = null;
+  private _lastActivityAt = 0;
   private _networkBlocked = false;
   // Reconnect interval sent by the server via `retry:` field.
   // Overrides the configured policy for all subsequent reconnects.
@@ -631,22 +631,44 @@ export class NativeSSE {
     this._dispatch('open', evt);
   };
 
-  /** Called by SseParser for all transports (native, XHR, Fetch). */
-  private _onMessage = (raw: NativeMessageEvent): void => {
-    if (raw.streamId !== this._streamId) return;
+  /**
+   * One parser per connection attempt, shared by every transport. Events go
+   * straight to `_onParsed`: no intermediate event object per message.
+   */
+  private _createParser(sid: string): SseParser {
+    return new SseParser({
+      maxLineLength: this._opts.maxLineLength ?? 1_048_576,
+      maxEventSize:  this._opts.maxEventSize,
+      maxIdLength:   this._opts.maxIdLength,
+      onEvent: (parsed) => this._onParsed(sid, parsed.type, parsed.data, parsed.id),
+      onRetry: (ms) => { this._serverRetryMs = this._acceptServerRetry(ms); },
+      onParseError: (reason) => {
+        this._onError({
+          streamId:  sid,
+          message:   reason,
+          errorCode: 'PARSE_ERROR',
+          isFatal:   false,
+        });
+      },
+    });
+  }
 
-    if (raw.id) {
-      this._lastEventId         = raw.id;
-      this._metrics.lastEventId = raw.id;
-      this._persister?.set(raw.id);
+  /** Called by the parser for every event, on all transports (native, XHR, fetch). */
+  private _onParsed(sid: string, type: string, data: string, id: string | null): void {
+    if (sid !== this._streamId) return;
+
+    if (id) {
+      this._lastEventId         = id;
+      this._metrics.lastEventId = id;
+      this._persister?.set(id);
     }
 
     this._metrics.eventsReceived    += 1;
     this._metrics.lastEventTimestamp = Date.now();
 
     const evt: SseMessageEvent = {
-      type:        raw.eventType || 'message',
-      data:        raw.data,
+      type,
+      data,
       lastEventId: this._lastEventId,
       origin:      this._url,
     };
@@ -656,7 +678,7 @@ export class NativeSSE {
     } else {
       this._deliverSingle(evt);
     }
-  };
+  }
 
   /** Called by the native transport for each raw SSE chunk received. */
   private _onChunk = (raw: NativeChunkEvent): void => {
@@ -745,28 +767,7 @@ export class NativeSSE {
     if (this._lastEventId) headers['Last-Event-ID'] = this._lastEventId;
 
     // Create a fresh parser for this connection attempt.
-    this._parser = new SseParser({
-      maxLineLength: this._opts.maxLineLength ?? 1_048_576,
-      maxEventSize: this._opts.maxEventSize,
-      maxIdLength: this._opts.maxIdLength,
-      onEvent: (parsed) => {
-        this._onMessage({
-          streamId:  sid,
-          eventType: parsed.type,
-          data:      parsed.data,
-          id:        parsed.id ?? '',
-        });
-      },
-      onRetry: (ms) => { this._serverRetryMs = this._acceptServerRetry(ms); },
-      onParseError: (reason) => {
-        this._onError({
-          streamId:  sid,
-          message:   reason,
-          errorCode: 'PARSE_ERROR',
-          isFatal:   false,
-        });
-      },
-    });
+    this._parser = this._createParser(sid);
 
     const xhr = new XMLHttpRequest();
     this._xhr = xhr;
@@ -866,28 +867,7 @@ export class NativeSSE {
     };
     if (this._lastEventId) headers['Last-Event-ID'] = this._lastEventId;
 
-    this._parser = new SseParser({
-      maxLineLength: this._opts.maxLineLength ?? 1_048_576,
-      maxEventSize: this._opts.maxEventSize,
-      maxIdLength: this._opts.maxIdLength,
-      onEvent: (parsed) => {
-        this._onMessage({
-          streamId:  sid,
-          eventType: parsed.type,
-          data:      parsed.data,
-          id:        parsed.id ?? '',
-        });
-      },
-      onRetry: (ms) => { this._serverRetryMs = this._acceptServerRetry(ms); },
-      onParseError: (reason) => {
-        this._onError({
-          streamId:  sid,
-          message:   reason,
-          errorCode: 'PARSE_ERROR',
-          isFatal:   false,
-        });
-      },
-    });
+    this._parser = this._createParser(sid);
 
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     if (this._opts.timeout) {
@@ -1064,28 +1044,7 @@ export class NativeSSE {
     if (this._lastEventId) headers['Last-Event-ID'] = this._lastEventId;
 
     // Create a fresh parser for this native connection attempt.
-    this._parser = new SseParser({
-      maxLineLength: this._opts.maxLineLength ?? 1_048_576,
-      maxEventSize: this._opts.maxEventSize,
-      maxIdLength: this._opts.maxIdLength,
-      onEvent: (parsed) => {
-        this._onMessage({
-          streamId:  sid,
-          eventType: parsed.type,
-          data:      parsed.data,
-          id:        parsed.id ?? '',
-        });
-      },
-      onRetry: (ms) => { this._serverRetryMs = this._acceptServerRetry(ms); },
-      onParseError: (reason) => {
-        this._onError({
-          streamId:  sid,
-          message:   reason,
-          errorCode: 'PARSE_ERROR',
-          isFatal:   false,
-        });
-      },
-    });
+    this._parser = this._createParser(sid);
 
     native.connect(this._streamId, this._url, {
       method:        this._opts.method        ?? 'GET',
@@ -1295,11 +1254,26 @@ export class NativeSSE {
 
   // ── Helpers ─────────────────────────────────────────────────────────────────
 
+  /**
+   * Record activity for stale detection. Called on every chunk, so it only
+   * stamps the time: clearing and re-arming a timer per chunk cost two native
+   * timer calls each, doubling the JS cost of a token stream. The timer
+   * re-arms itself for the remainder when it finds the stream was active.
+   */
   private _resetStaleTimer(): void {
     if (!this._staleTimeoutMs) return;
-    if (this._staleTimer !== null) clearTimeout(this._staleTimer);
+    this._lastActivityAt = Date.now();
+    if (this._staleTimer === null) this._armStaleTimer(this._staleTimeoutMs);
+  }
+
+  private _armStaleTimer(delayMs: number): void {
     this._staleTimer = setTimeout(() => {
       this._staleTimer = null;
+      const idleMs = Date.now() - this._lastActivityAt;
+      if (idleMs < this._staleTimeoutMs) {
+        this._armStaleTimer(this._staleTimeoutMs - idleMs);
+        return;
+      }
       const s = this._sm.state;
       if (s !== SSE_STATE.OPEN && s !== SSE_STATE.CONNECTING) return;
 
@@ -1325,7 +1299,7 @@ export class NativeSSE {
         NativeNativeSse?.disconnect(this._streamId);
       }
       this._scheduleReconnect();
-    }, this._staleTimeoutMs);
+    }, delayMs);
   }
 
   private _clearStaleTimer(): void {

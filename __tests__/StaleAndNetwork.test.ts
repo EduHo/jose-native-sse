@@ -63,6 +63,34 @@ describe('NativeSSE – stale detection', () => {
     sse.close();
   });
 
+  it('does not re-arm a timer per chunk, and still fires on time', () => {
+    const sse = new NativeSSE(URL, { staleTimeoutMs: 5_000 });
+    emitOpen();
+    const setSpy = jest.spyOn(global, 'setTimeout');
+    const clearSpy = jest.spyOn(global, 'clearTimeout');
+
+    // 1000 chunks over 10 s: one every 10 ms.
+    for (let i = 0; i < 1000; i++) {
+      jest.advanceTimersByTime(10);
+      emitMessage('t');
+    }
+    expect(sse.state).toBe(SSE_STATE.OPEN);
+    // A timer per chunk used to mean 1000 set + 1000 clear calls. Now only the
+    // expiry re-arms itself: about one per stale period.
+    expect(setSpy.mock.calls.length).toBeLessThan(10);
+    expect(clearSpy).not.toHaveBeenCalled();
+
+    // Silence: fires 5 s after the last chunk, not earlier.
+    jest.advanceTimersByTime(4_990);
+    expect(sse.state).toBe(SSE_STATE.OPEN);
+    jest.advanceTimersByTime(20);
+    expect(sse.state).toBe(SSE_STATE.RECONNECTING);
+
+    setSpy.mockRestore();
+    clearSpy.mockRestore();
+    sse.close();
+  });
+
   it('resets the stale timer on open event', () => {
     const sse = new NativeSSE(URL, { staleTimeoutMs: 3_000 });
     emitOpen(); // timer starts here

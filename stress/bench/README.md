@@ -53,3 +53,16 @@ node ../../stress/bench/run.mjs --platform android
 
 JS event-loop lag is how late a 10 ms interval fires while events arrive:
 the delay the app's own JS work would see.
+
+## JS path only
+
+`stress/bench/js/` measures the library's JavaScript per event, without a
+device: the real `NativeSSE`, parser and dispatch, fed pre-built chunks through
+a stubbed native module. `--jitless` approximates Hermes, which interprets
+without a JIT.
+
+```sh
+bash stress/bench/js/build.sh
+node --jitless stress/bench/js/pipeline.mjs
+BENCH_OPTS='{"staleTimeoutMs":30000}' node --jitless stress/bench/js/pipeline.mjs
+```

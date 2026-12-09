@@ -13,6 +13,8 @@ export default tseslint.config(
       'example-expo/',
       'node_modules/',
       'coverage/',
+      'stress/bench/js/out/',
+      'stress/bench/results/',
       // Native build output: Gradle writes JS into its HTML test reports.
       'android/build/',
       'ios/build/',

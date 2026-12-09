@@ -54,3 +54,4 @@ local.properties
 
 # On-device benchmark reports
 stress/bench/results/
+stress/bench/js/out/

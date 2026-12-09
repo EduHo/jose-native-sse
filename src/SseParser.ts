@@ -75,8 +75,12 @@ export class SseParser {
 
   // SSE event field accumulators.
   private eventType = '';
-  private dataLines: string[] = [];
-  private dataSize = 0;
+  // The event's data so far, lines already joined with "\n". A string, not an
+  // array joined at dispatch: almost every event has one data line, and the
+  // array cost an allocation plus a join per event.
+  private data = '';
+  /** Whether any `data:` line arrived (data itself may legitimately be ''). */
+  private hasData = false;
   /** True when the event in progress exceeded maxEventSize and was discarded. */
   private eventOverflow = false;
   private lastEventId = '';
@@ -202,8 +206,8 @@ export class SseParser {
     this.lineBuffer    = '';
     this.lineOverflow  = false;
     this.eventType     = '';
-    this.dataLines     = [];
-    this.dataSize      = 0;
+    this.data          = '';
+    this.hasData       = false;
     this.eventOverflow = false;
     this._lastRetry    = null;
     this._bomHandled   = false;
@@ -269,18 +273,18 @@ export class SseParser {
       case 'data': {
         if (this.eventOverflow) return; // event already abandoned
         // +1 for the newline join() will insert.
-        const next = this.dataSize + value.length + (this.dataLines.length ? 1 : 0);
+        const next = this.data.length + value.length + (this.hasData ? 1 : 0);
         if (next > this.maxEventSize) {
           this.onParseError(
             `Event exceeds max size (${next} > ${this.maxEventSize}) — discarded`,
           );
           this.eventOverflow = true;
-          this.dataLines = [];
-          this.dataSize = 0;
+          this.data = '';
+          this.hasData = false;
           return;
         }
-        this.dataLines.push(value);
-        this.dataSize = next;
+        this.data = this.hasData ? this.data + '\n' + value : value;
+        this.hasData = true;
         break;
       }
       case 'id':
@@ -316,17 +320,17 @@ export class SseParser {
     if (this.eventOverflow) {
       this.eventOverflow = false;
       this.eventType = '';
-      this.dataLines = [];
-      this.dataSize = 0;
+      this.data = '';
+      this.hasData = false;
       return;
     }
 
-    if (this.dataLines.length === 0) {
+    if (!this.hasData) {
       this.eventType = '';
       return;
     }
 
-    const data = this.dataLines.join('\n');
+    const data = this.data;
     const event: ParsedEvent = {
       type: this.eventType === '' ? 'message' : this.eventType,
       data,
@@ -337,8 +341,8 @@ export class SseParser {
     const byteLength = data.length; // JS-side approximation
 
     this.eventType = '';
-    this.dataLines = [];
-    this.dataSize = 0;
+    this.data = '';
+    this.hasData = false;
     this._lastRetry = null;
 
     this.onEventCb(event, byteLength);

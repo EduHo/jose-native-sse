@@ -1347,6 +1347,13 @@ C++ / ObjC++ / Kotlin bridge at build time. The JS layer resolves the module
 through `TurboModuleRegistry`, which falls back to the legacy `NativeModules`
 registry on RN versions that still have one.
 
+Native events use codegen's typed emitters (`onOpen`, `onChunk`, `onError`,
+`onClose` in the spec): each is delivered to this module's own subscribers,
+with its payload type generated from the spec, instead of being broadcast on
+the global `RCTDeviceEventEmitter` and matched by name. On RN 0.76–0.81 with the
+New Architecture turned off, the module falls back to the old `sse_*` events
+through `NativeEventEmitter`; nothing changes for the app either way.
+
 The native layer is a **pure transport**: it opens the HTTP connection and
 forwards decoded text. Every SSE limit (`maxLineLength`, `maxEventSize`,
 `maxIdLength`) is enforced by `SseParser` in JS, so those options never cross the
@@ -1362,7 +1369,7 @@ bridge.
   │  URLSession / OkHttp                     │
   │  ↓ raw UTF-8 bytes                       │
   │  onChunk(text, byteLength)               │
-  │  ↓ sse_chunk event to JS bridge          │
+  │  ↓ onChunk typed TurboModule event       │
   └──────────────────────────────────────────┘
                       ↓
   JavaScript (all transports share this path)

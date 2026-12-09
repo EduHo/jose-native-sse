@@ -2,7 +2,7 @@
  * react-native mock for Jest (V2).
  *
  * Exports test helpers:
- *   __emit(event, data)       – simulate a native event
+ *   __emit(event, data)       – simulate a native event (typed or legacy path)
  *   __reset()                 – clear all state between tests
  *   __setAppState(state)      – simulate app going background/foreground
  */
@@ -33,6 +33,29 @@ export const NativeEventEmitter = jest.fn().mockImplementation(() => ({
   }),
 }));
 
+// ─── Typed TurboModule emitters ──────────────────────────────────────────────
+
+/**
+ * A codegen `EventEmitter` member: `module.onOpen(handler)` returns a
+ * subscription. It feeds from the same listener table as NativeEventEmitter
+ * under the legacy `sse_*` name, so `__emit('sse_open', …)` reaches either
+ * path.
+ */
+function typedEmitter(event: string) {
+  return (listener: Listener) => {
+    if (!_listeners.has(event)) _listeners.set(event, []);
+    _listeners.get(event)!.push(listener);
+    return {
+      remove: () => {
+        const arr = _listeners.get(event);
+        if (!arr) return;
+        const idx = arr.indexOf(listener);
+        if (idx !== -1) arr.splice(idx, 1);
+      },
+    };
+  };
+}
+
 // ─── NativeModules ────────────────────────────────────────────────────────────
 
 export const NativeModules = {
@@ -42,7 +65,11 @@ export const NativeModules = {
     disconnectAll: jest.fn(),
     addListener: jest.fn(),
     removeListeners: jest.fn(),
-  },
+    onOpen: typedEmitter('sse_open'),
+    onChunk: typedEmitter('sse_chunk'),
+    onError: typedEmitter('sse_error'),
+    onClose: typedEmitter('sse_close'),
+  } as Record<string, unknown>,
 };
 
 // ─── TurboModuleRegistry ──────────────────────────────────────────────────────

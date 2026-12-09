@@ -58,7 +58,7 @@ class NativeSseModule(private val reactContext: ReactApplicationContext) :
                 val hdrsMap = Arguments.createMap()
                 for ((k, v) in respHeaders) hdrsMap.putString(k, v)
                 params.putMap("headers", hdrsMap)
-                sendEvent("sse_open", params)
+                emitOpen(params)
             },
 
             onChunk = { chunk, byteLength ->
@@ -66,7 +66,7 @@ class NativeSseModule(private val reactContext: ReactApplicationContext) :
                 params.putString("streamId",   streamId)
                 params.putString("chunk",      chunk)
                 params.putInt("byteLength",    byteLength)
-                sendEvent("sse_chunk", params)
+                emitChunk(params)
             },
 
             onError = { message, statusCode, errorCode, isFatal, retryAfter ->
@@ -77,7 +77,7 @@ class NativeSseModule(private val reactContext: ReactApplicationContext) :
                 params.putBoolean("isFatal",  isFatal)
                 if (statusCode != null) params.putInt("statusCode", statusCode)
                 if (!retryAfter.isNullOrEmpty()) params.putString("retryAfter", retryAfter)
-                sendEvent("sse_error", params)
+                emitError(params)
                 // Every error ends this connection, fatal or not: JS reconnects
                 // under a new streamId, so keeping the entry only leaked it.
                 connections.remove(streamId)
@@ -86,7 +86,7 @@ class NativeSseModule(private val reactContext: ReactApplicationContext) :
             onClose = {
                 val params: WritableMap = Arguments.createMap()
                 params.putString("streamId", streamId)
-                sendEvent("sse_close", params)
+                emitClose(params)
                 connections.remove(streamId)
             },
         )
@@ -104,7 +104,7 @@ class NativeSseModule(private val reactContext: ReactApplicationContext) :
         connections.clear()
     }
 
-    // No-ops required by TurboModule spec / RCTEventEmitter subscription tracking.
+    // Kept in the spec for the legacy bridge's NativeEventEmitter; no-ops.
     // Note: codegen maps the spec's `number` to `Double`, not `Int`.
     override fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
     override fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Double) {}
@@ -119,7 +119,27 @@ class NativeSseModule(private val reactContext: ReactApplicationContext) :
 
     // ─── Helpers ────────────────────────────────────────────────────────────────
 
-    private fun sendEvent(name: String, params: WritableMap) {
+    // New Architecture: the typed emitters codegen generated from the spec's
+    // `onOpen` / `onChunk` / … members. The TurboModule runtime installs the
+    // callback they use when JS first loads the module. Without it (legacy
+    // bridge, RN 0.76–0.81 with the New Architecture off) fall back to the
+    // global RCTDeviceEventEmitter under the old `sse_*` names.
+    private val typedEvents: Boolean
+        get() = mEventEmitterCallback != null
+
+    private fun emitOpen(params: WritableMap) =
+        if (typedEvents) emitOnOpen(params) else emitLegacy("sse_open", params)
+
+    private fun emitChunk(params: WritableMap) =
+        if (typedEvents) emitOnChunk(params) else emitLegacy("sse_chunk", params)
+
+    private fun emitError(params: WritableMap) =
+        if (typedEvents) emitOnError(params) else emitLegacy("sse_error", params)
+
+    private fun emitClose(params: WritableMap) =
+        if (typedEvents) emitOnClose(params) else emitLegacy("sse_close", params)
+
+    private fun emitLegacy(name: String, params: WritableMap) {
         reactContext
             .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
             ?.emit(name, params)

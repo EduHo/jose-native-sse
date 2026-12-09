@@ -1,5 +1,5 @@
 import { NativeEventEmitter, Platform } from 'react-native';
-import type { EmitterSubscription } from 'react-native';
+import type { EventSubscription } from 'react-native';
 import { AppLifecycleManager } from './AppLifecycleManager';
 import NativeNativeSse from './NativeNativeSse';
 import { NetworkMonitor } from './NetworkMonitor';
@@ -39,19 +39,14 @@ import type {
 // `global.__turboModuleProxy` was also unreliable in bridgeless mode (RN 0.82+),
 // where that global can be absent.
 
-// RN 0.87+ types `addListener` from this map; without it every payload is
-// `Object` and the typed handlers below are rejected.
-type NativeSseEvents = {
+// Legacy-bridge event names (RN 0.76–0.81 with the New Architecture off).
+// RN 0.87+ types `addListener` from this map.
+type LegacyNativeSseEvents = {
   sse_open: [NativeOpenEvent];
   sse_chunk: [NativeChunkEvent];
   sse_error: [NativeErrorEvent];
   sse_close: [NativeCloseEvent];
 };
-
-const emitter =
-  NativeNativeSse != null
-    ? new NativeEventEmitter<NativeSseEvents>(NativeNativeSse)
-    : null;
 
 // ─── Streaming-fetch capability ───────────────────────────────────────────────
 
@@ -91,23 +86,37 @@ interface NativeStreamHandlers {
 }
 
 const streamRegistry = new Map<string, NativeStreamHandlers>();
-let nativeSubscriptions: EmitterSubscription[] = [];
+let nativeSubscriptions: EventSubscription[] = [];
+let legacyEmitter: NativeEventEmitter<LegacyNativeSseEvents> | null = null;
+
+const routeOpen  = (e: NativeOpenEvent)  => streamRegistry.get(e.streamId)?.open(e);
+const routeChunk = (e: NativeChunkEvent) => streamRegistry.get(e.streamId)?.chunk(e);
+const routeError = (e: NativeErrorEvent) => streamRegistry.get(e.streamId)?.error(e);
+const routeClose = (e: NativeCloseEvent) => streamRegistry.get(e.streamId)?.close(e);
 
 function ensureNativeWiring(): void {
-  if (!emitter || nativeSubscriptions.length > 0) return;
+  const mod = NativeNativeSse;
+  if (!mod || nativeSubscriptions.length > 0) return;
+
+  // New Architecture: the module's own typed emitters (codegen `EventEmitter`
+  // members). On the legacy bridge the module object has no such members.
+  if (typeof mod.onOpen === 'function') {
+    nativeSubscriptions = [
+      mod.onOpen(routeOpen),
+      mod.onChunk(routeChunk),
+      // The spec types errorCode as string; native only sends SseErrorCode values.
+      mod.onError((e) => routeError(e as NativeErrorEvent)),
+      mod.onClose(routeClose),
+    ];
+    return;
+  }
+
+  legacyEmitter ??= new NativeEventEmitter<LegacyNativeSseEvents>(mod);
   nativeSubscriptions = [
-    emitter.addListener('sse_open', (e: NativeOpenEvent) =>
-      streamRegistry.get(e.streamId)?.open(e),
-    ),
-    emitter.addListener('sse_chunk', (e: NativeChunkEvent) =>
-      streamRegistry.get(e.streamId)?.chunk(e),
-    ),
-    emitter.addListener('sse_error', (e: NativeErrorEvent) =>
-      streamRegistry.get(e.streamId)?.error(e),
-    ),
-    emitter.addListener('sse_close', (e: NativeCloseEvent) =>
-      streamRegistry.get(e.streamId)?.close(e),
-    ),
+    legacyEmitter.addListener('sse_open', routeOpen),
+    legacyEmitter.addListener('sse_chunk', routeChunk),
+    legacyEmitter.addListener('sse_error', routeError),
+    legacyEmitter.addListener('sse_close', routeClose),
   ];
 }
 
@@ -712,7 +721,7 @@ export class NativeSSE {
   // ── Native transport listeners ───────────────────────────────────────────────
 
   private _attachNativeListeners(): void {
-    if (!emitter) return;
+    if (!NativeNativeSse) return;
     registerStream(this._streamId, {
       open: this._onOpen,
       chunk: this._onChunk,

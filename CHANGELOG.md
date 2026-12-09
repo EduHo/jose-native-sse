@@ -61,6 +61,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **Native events use typed TurboModule emitters.** The spec declares
+  `onOpen`, `onChunk`, `onError` and `onClose` as codegen `EventEmitter`s; iOS
+  emits through `NativeNativeSseSpecBase` (the module no longer subclasses
+  `RCTEventEmitter` on the New Architecture) and Android through the generated
+  `emitOn…` methods. Events go to the module's own subscribers instead of the
+  global `RCTDeviceEventEmitter`, payload types come from the spec, and there
+  is no listener count left to drop events. The legacy bridge (RN 0.76–0.81
+  with the New Architecture off) keeps the `sse_*` events through
+  `NativeEventEmitter`. No API change for apps; a rebuild regenerates codegen.
 - **`persistLastEventId` writes are throttled.** Every event with an `id:` used
   to cost one `storageAdapter.setItem` call, hundreds a second on a token
   stream. Now the first new ID is written at once and later ones collapse into

@@ -44,11 +44,35 @@ RCT_EXPORT_MODULE(NativeNativeSse)
   [_connections removeAllObjects];
 }
 
-// ─── RCTEventEmitter ─────────────────────────────────────────────────────────
+// ─── Event emission ──────────────────────────────────────────────────────────
 
+#ifdef RCT_NEW_ARCH_ENABLED
+// Typed emitters from the codegen base class. They deliver to this module's
+// own JS subscribers only, with no global event bus and no listener count.
+- (void)_emitOpen:(NSDictionary *)body  { [self emitOnOpen:body]; }
+- (void)_emitChunk:(NSDictionary *)body { [self emitOnChunk:body]; }
+- (void)_emitError:(NSDictionary *)body { [self emitOnError:body]; }
+- (void)_emitClose:(NSDictionary *)body { [self emitOnClose:body]; }
+
+// Kept in the spec for the legacy bridge; nothing to track here.
+- (void)addListener:(NSString *)eventName {}
+- (void)removeListeners:(double)count     {}
+#else
 - (NSArray<NSString *> *)supportedEvents {
   return @[@"sse_open", @"sse_chunk", @"sse_error", @"sse_close"];
 }
+
+- (void)_emitOpen:(NSDictionary *)body  { [self sendEventWithName:@"sse_open"  body:body]; }
+- (void)_emitChunk:(NSDictionary *)body { [self sendEventWithName:@"sse_chunk" body:body]; }
+- (void)_emitError:(NSDictionary *)body { [self sendEventWithName:@"sse_error" body:body]; }
+- (void)_emitClose:(NSDictionary *)body { [self sendEventWithName:@"sse_close" body:body]; }
+
+// Must delegate to super so that RCTEventEmitter's _listenerCount is
+// maintained: sendEventWithName:body: drops events while it is 0.
+- (void)addListener:(NSString *)eventName { [super addListener:eventName]; }
+- (void)removeListeners:(double)count     { [super removeListeners:count]; }
+#endif
+
 // ─── Exported methods ─────────────────────────────────────────────────────────
 
 /// Shared implementation used by both Old and New Architecture entry points.
@@ -75,7 +99,7 @@ RCT_EXPORT_MODULE(NativeNativeSse)
 
     conn.onOpen = ^(NSInteger statusCode, NSDictionary<NSString *, NSString *> *respHeaders) {
       __strong NativeSse *s = weakSelf; if (!s) return;
-      [s sendEventWithName:@"sse_open" body:@{
+      [s _emitOpen:@{
         @"streamId":   streamId,
         @"statusCode": @(statusCode),
         @"headers":    respHeaders,
@@ -84,7 +108,7 @@ RCT_EXPORT_MODULE(NativeNativeSse)
 
     conn.onChunk = ^(NSString *chunk, NSInteger byteLen) {
       __strong NativeSse *s = weakSelf; if (!s) return;
-      [s sendEventWithName:@"sse_chunk" body:@{
+      [s _emitChunk:@{
         @"streamId":   streamId,
         @"chunk":      chunk,
         @"byteLength": @(byteLen),
@@ -101,7 +125,7 @@ RCT_EXPORT_MODULE(NativeNativeSse)
 
     conn.onClose = ^{
       __strong NativeSse *s = weakSelf; if (!s) return;
-      [s sendEventWithName:@"sse_close" body:@{ @"streamId": streamId }];
+      [s _emitClose:@{ @"streamId": streamId }];
       dispatch_async(s->_queue, ^{ [s->_connections removeObjectForKey:streamId]; });
     };
 
@@ -183,13 +207,6 @@ RCT_EXPORT_METHOD(disconnect:(NSString *)streamId) { [self _disconnectImpl:strea
 RCT_EXPORT_METHOD(disconnectAll)                   { [self _disconnectAllImpl]; }
 #endif
 
-// Required by NativeNativeSseSpec (New Architecture) and RCTEventEmitter (Old
-// Architecture). Must delegate to super so that RCTEventEmitter's internal
-// _listenerCount is maintained — sendEventWithName:body: silently drops events
-// when that counter is 0, which caused "Sending sse_X with no listeners" warnings.
-- (void)addListener:(NSString *)eventName { [super addListener:eventName]; }
-- (void)removeListeners:(double)count     { [super removeListeners:count]; }
-
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 - (void)sendError:(NSString *)streamId
@@ -207,7 +224,7 @@ RCT_EXPORT_METHOD(disconnectAll)                   { [self _disconnectAllImpl]; 
   } mutableCopy];
   if (statusCode >= 0) body[@"statusCode"] = @(statusCode);
   if (retryAfter.length > 0) body[@"retryAfter"] = retryAfter;
-  [self sendEventWithName:@"sse_error" body:body];
+  [self _emitError:body];
 }
 
 // ─── New Architecture TurboModule ─────────────────────────────────────────────

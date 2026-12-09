@@ -30,9 +30,12 @@ The browser `EventSource` API does not exist in React Native. Common workarounds
 
 ## Features
 
-- Full SSE spec — `data`, `event`, `id`, `retry` fields
+- Full SSE spec — `data`, `event`, `id`, `retry` fields; HTTP 204 stops the stream
 - Auto-reconnect with **fixed** or **exponential backoff** policies
-- `Last-Event-ID` preserved across reconnects (optionally persisted to storage)
+- `Last-Event-ID` preserved across reconnects (optionally persisted to storage, with throttled writes)
+- `Retry-After` honoured on 429 / 503 and other retryable HTTP errors
+- Response `Content-Type` validated — a captive portal's HTML page fails fast instead of being parsed
+- `open` event carries the response `statusCode` and `headers`
 - POST / custom headers / request body support
 - 8-state machine — `idle → connecting → open → stale → reconnecting → paused → closed → failed`
 - `stateChange` event — fires on every state transition with `{ from, to }`
@@ -46,7 +49,8 @@ The browser `EventSource` API does not exist in React Native. Common workarounds
 - Buffer overflow protection (configurable `maxLineLength`)
 - Transport selection — native, XHR, Fetch (automatic fallback for Expo Go)
 - Full TypeScript typings
-- React Native New Architecture (TurboModules)
+- React Native New Architecture (TurboModules, typed codegen event emitters)
+- Small and fast — ~9 KB gzipped JS, no runtime dependencies, ~1 µs of JS per event ([Performance](#performance))
 
 ---
 
@@ -69,9 +73,11 @@ The browser `EventSource` API does not exist in React Native. Common workarounds
 5. [Recipes](#recipes)
 6. [TypeScript](#typescript)
 7. [New Architecture](#new-architecture)
-8. [Limits and hardening](#limits-and-hardening)
-9. [Contributing](#contributing)
-10. [License](#license)
+8. [Architecture — thin transport](#architecture--thin-transport)
+9. [Limits and hardening](#limits-and-hardening)
+10. [Performance](#performance)
+11. [Contributing](#contributing)
+12. [License](#license)
 
 ---
 
@@ -1184,6 +1190,8 @@ sse.onerror = (e) => {
 ```
 
 The timer resets on every received chunk, including heartbeat comments (`: ping\n\n`).
+Keeping it on is cheap: a chunk only records the time, and the timer re-arms
+itself when it expires, so a token stream does not pay for a timer per chunk.
 
 ---
 
@@ -1328,6 +1336,9 @@ import {
   AppLifecycleManager,
   NetworkMonitor,
   SseParser,
+  computeDelay,      // see Reconnect helpers
+  resolvePolicy,
+  parseRetryAfter,   // Retry-After header → milliseconds, or null
 } from 'jose-native-sse';
 ```
 
@@ -1383,6 +1394,12 @@ bridge.
   └──────────────────────────────────────────┘
 ```
 
+On iOS every stream shares one `URLSession` (each connection is its own
+task's delegate), so streams reuse TCP connections, TLS sessions and HTTP/2.
+On Android every stream shares one `OkHttpClient`. Both allow 64 concurrent
+streams per host: the platform defaults (4 on iOS, 5 on Android) would leave
+any further long-lived stream to the same host waiting forever.
+
 ---
 
 ## Limits and hardening
@@ -1422,6 +1439,55 @@ feed it to anything that evaluates code.
 
 ---
 
+## Performance
+
+Measured with the on-device benchmark in [`stress/bench/`](./stress/bench/README.md):
+the example app in **Release** with Hermes, against an SSE server on the same
+machine, so the figures are the library's own cost with no network in the way.
+Simulator and emulator CPU is the host Mac's, so compare rows with each other
+rather than reading them as phone battery figures.
+
+**Realistic loads** — native transport:
+
+| Load | Latency p50 / p99 | App CPU | Memory |
+|---|---|---|---|
+| 100 events/s | 1 / 2 ms (iOS) | 4–5 % | +3 MB |
+| LLM tokens, 60/s | 1 / 2 ms (iOS) | 3 % | no growth |
+| 10 streams × 20/s | 1 / 7 ms (iOS) | 5 % | no growth |
+| Open → first event | 1 ms (iOS), 6 ms (Android) | — | — |
+
+At these rates the JS thread stays free (event-loop lag equals the idle
+baseline). Batch mode adds the batching interval (~20 ms here) to latency in
+exchange for fewer renders.
+
+**Bursts** — events sent as fast as the socket allows:
+
+| | iOS native | iOS XHR | Android native | Android XHR |
+|---|---|---|---|---|
+| 256 B events | ~500 000 /s | 35 000 /s | 67 000 /s | 16 000 /s |
+| 64 KB events | ~460 MB/s | 8 MB/s | 11–15 MB/s | 3.5–4.4 MB/s |
+| Memory during the burst | | | +10 MB | +28 MB |
+
+The native transport is 3–60× faster than the XHR fallback and uses less
+memory: XHR keeps the whole response in `responseText` and has to reconnect
+to release it. Opening and closing streams in a loop (~1 900 cycles/s on iOS)
+leaves the JS heap where it started.
+
+**JS cost per event** (`stress/bench/js/`, Node without JIT as a stand-in for
+Hermes): 0.75 µs for a small event, 1.0 µs for a token event, including
+parsing, metrics and dispatch to the listener.
+
+**Size in the app:**
+
+| | Size |
+|---|---|
+| JavaScript | 30 KB minified, 9 KB gzipped, 56 KB Hermes bytecode |
+| iOS native | ~70 KB (Swift transport, module and generated codegen) |
+| Android native | ~25 KB dex before R8, plus ~5 KB of JNI glue |
+| Dependencies | none at runtime (AsyncStorage and NetInfo are optional peers) |
+
+---
+
 ## Contributing
 
 ```sh
@@ -1445,11 +1511,24 @@ suite stays a statement about intended behaviour.
 ```sh
 npm run stress          # boots the server, runs the JS scenarios, shuts it down
 npm run stress:android  # the Kotlin transport, via MockWebServer on the JVM
+npm run stress:ios      # the Swift transport, built for macOS (STRESS_TSAN=1 for ThreadSanitizer)
 ```
 
-The Android half matters because the UTF-8 defect it covers only exists in the
-interaction between OkHttp's read buffer and Kotlin's decoder — it cannot be
-observed from JS. See [stress/README.md](./stress/README.md).
+The native halves matter because some defects only exist inside the transport
+— the UTF-8 one, for instance, lives in the interaction between OkHttp's read
+buffer and Kotlin's decoder and cannot be observed from JS. See
+[stress/README.md](./stress/README.md).
+
+### Benchmarks
+
+```sh
+bash stress/bench/js/build.sh && node --jitless stress/bench/js/pipeline.mjs   # JS cost per event
+node stress/bench/run.mjs --platform ios                                        # on-device, see below
+```
+
+The on-device benchmark needs the example app built in Release with
+`EXPO_PUBLIC_BENCH=1`; [stress/bench/README.md](./stress/bench/README.md) has
+the steps for both platforms.
 
 ### Running the example app
 
@@ -1469,9 +1548,15 @@ Before opening a PR: all tests must pass, new features need tests, follow the ex
 
 ## Changelog
 
-See [CHANGELOG.md](./CHANGELOG.md). **0.3.0** is a security and correctness
-release with breaking changes — read the *Changed — breaking* section before
-upgrading.
+See [CHANGELOG.md](./CHANGELOG.md).
+
+- **0.4.0** validates the response `Content-Type` by default: a server that
+  sends something other than `text/event-stream` now fails with
+  `INVALID_CONTENT_TYPE` (opt out with `validateContentType: false`), and
+  `SseErrorCode` gains that member. A native rebuild is needed for the typed
+  event emitters.
+- **0.3.0** is a security and correctness release with breaking changes — read
+  its *Changed — breaking* section before upgrading.
 
 ---
 

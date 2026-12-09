@@ -2,9 +2,10 @@
 
 Runs the library inside the example app, built in **Release**, against a local
 SSE server, and measures what an app pays for it: throughput, latency, JS
-thread impact, connection setup, CPU and memory of the app process. Every
-transport (`native`, `fetch`, `xhr`) runs the same scenarios, so the numbers
-compare like for like.
+thread impact, connection setup, CPU and memory of the app process. Each
+transport runs the same scenarios, so the numbers compare like for like. The
+default is `--transports native,xhr`: React Native's `fetch` has no streaming
+body, so the `fetch` transport cannot run there.
 
 The device talks to `127.0.0.1:3100`. Loopback has no network latency or
 bandwidth limit, so these are the library's own costs, not what a real network

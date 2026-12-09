@@ -2,6 +2,7 @@ package com.nativesse
 
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -48,8 +49,8 @@ internal class SseConnection(
     private val onOpen:  (statusCode: Int, headers: Map<String, String>) -> Unit,
     /** Parameters: decoded text, UTF-8 byte length actually read. */
     private val onChunk: (chunk: String, byteLength: Int) -> Unit,
-    /** Parameters: message, statusCode (null = not HTTP), errorCode, isFatal. */
-    private val onError: (message: String, statusCode: Int?, errorCode: String, isFatal: Boolean) -> Unit,
+    /** Parameters: message, statusCode (null = not HTTP), errorCode, isFatal, raw Retry-After header. */
+    private val onError: (message: String, statusCode: Int?, errorCode: String, isFatal: Boolean, retryAfter: String?) -> Unit,
     private val onClose: () -> Unit,
 ) {
     private val cancelled = AtomicBoolean(false)
@@ -67,9 +68,18 @@ internal class SseConnection(
          * No read timeout: silence is normal on an SSE stream, and zombie
          * detection belongs to the JS `staleTimeoutMs` option, which knows
          * whether events are still arriving.
+         *
+         * Own dispatcher: OkHttp's default runs at most 5 async calls per
+         * host and queues the rest until one finishes. An SSE call never
+         * finishes, so a 6th stream to the same server never started. 64
+         * matches `httpMaximumConnectionsPerHost` on iOS.
          */
         private val sharedClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
+                .dispatcher(Dispatcher().apply {
+                    maxRequests = 256
+                    maxRequestsPerHost = 64
+                })
                 .retryOnConnectionFailure(false)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)
@@ -151,7 +161,7 @@ internal class SseConnection(
                 if (cancelled.get()) return
                 val isTimeout = e is SocketTimeoutException
                 onError(e.message ?: "Connection failed", null,
-                    if (isTimeout) "TIMEOUT_ERROR" else "NETWORK_ERROR", false)
+                    if (isTimeout) "TIMEOUT_ERROR" else "NETWORK_ERROR", false, null)
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -159,21 +169,28 @@ internal class SseConnection(
 
                 val statusCode = response.code
                 if (statusCode < 200 || statusCode >= 300) {
+                    // Raw header; JS parses both the seconds and HTTP-date forms.
+                    val retryAfter = response.header("Retry-After")
                     response.close()
-                    onError("HTTP $statusCode", statusCode, "HTTP_ERROR", true)
+                    // Same rule as JS `isFatalHttpStatus`: 4xx is permanent
+                    // except 408/429; 5xx is transient and must be retried.
+                    val isFatal = statusCode in 400..499 && statusCode != 408 && statusCode != 429
+                    onError("HTTP $statusCode", statusCode, "HTTP_ERROR", isFatal, retryAfter)
                     return
                 }
 
+                // Repeated headers are joined with ", " (RFC 9110 §5.3) rather
+                // than the last one silently winning — iOS and fetch do the same.
                 val respHeaders = buildMap {
-                    for (i in 0 until response.headers.size) {
-                        put(response.headers.name(i), response.headers.value(i))
+                    for (name in response.headers.names()) {
+                        put(name, response.headers.values(name).joinToString(", "))
                     }
                 }
                 onOpen(statusCode, respHeaders)
 
                 response.use { r ->
                     val bodyStream = r.body?.byteStream() ?: run {
-                        onError("Empty response body", null, "NETWORK_ERROR", false)
+                        onError("Empty response body", null, "NETWORK_ERROR", false, null)
                         return
                     }
                     try {
@@ -183,7 +200,7 @@ internal class SseConnection(
                         if (!cancelled.get()) {
                             val isTimeout = e is SocketTimeoutException
                             onError(e.message ?: "Stream read error", null,
-                                if (isTimeout) "TIMEOUT_ERROR" else "NETWORK_ERROR", false)
+                                if (isTimeout) "TIMEOUT_ERROR" else "NETWORK_ERROR", false, null)
                         }
                     }
                 }

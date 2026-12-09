@@ -28,7 +28,7 @@ export class NetworkMonitor {
 
     if (autoNetInfo) {
       try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        // eslint-disable-next-line @typescript-eslint/no-require-imports -- optional peer, loaded lazily
         const mod = require('@react-native-community/netinfo');
         const NetInfo = mod.default ?? mod;
         this._unsub = NetInfo.addEventListener(

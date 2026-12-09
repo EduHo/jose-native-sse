@@ -1,0 +1,5 @@
+# Swift's deinit reads ivars last written by the URLSession delegate thread.
+# The happens-before edge is the atomic refcount release in the Swift runtime,
+# which TSan does not instrument, so every object destroyed on another thread
+# looks like a race. Not one: deinit only runs once no other reference exists.
+race:__ivar_destroyer

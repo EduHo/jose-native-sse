@@ -34,6 +34,13 @@ cd example-expo/android
 ./gradlew :jose-native-sse:testDebugUnitTest
 ```
 
+The iOS half builds the shipped `ios/SseConnection.swift` for macOS (same
+URLSession) and runs it against the server; needs Xcode command-line tools:
+
+```sh
+npm run stress:ios
+```
+
 ## What each part covers
 
 ### `server.mjs` — adversarial SSE server
@@ -53,6 +60,11 @@ That is what makes the UTF-8 cases reproducible instead of accidental.
 | `/flood` | Throughput |
 | `/silent` | Opens then goes quiet — stale detection |
 | `/forbidden` | 403, must not be retried |
+| `/busy` | 503 with `Retry-After: 7` |
+| `/echo-headers` | Echoes the request's Authorization and Cookie as one event |
+| `/redirect-cross-origin`, `/redirect-same-origin` | Credentials must be dropped / kept across the redirect |
+| `/repeated-headers` | `X-Repeat` sent twice: transports must join, not overwrite |
+| `/once`, `/sockets` | One event then a clean end; TCP connection count, to prove reuse |
 
 ### `wire.mjs` — decoder comparison over real HTTP
 
@@ -85,6 +97,19 @@ or by reading the Kotlin in isolation.
 - Credentials stripped on a cross-origin redirect, via a second MockWebServer
 - Thread accumulation across 60 connect/disconnect cycles
 - 400 concurrent connect/disconnect cycles against the cancellation flag
+
+### `ios/main.swift` — the real Swift transport
+
+Compiles `ios/SseConnection.swift` unchanged for macOS together with a small
+harness, and drives it over real sockets:
+
+- UTF-8 split across reads: 50 intact payloads, no replacement characters
+- 12 concurrent streams to one host all open (the per-host connection cap)
+- No callbacks after `disconnect()`; 100 connect/disconnect cycles
+- 20 sequential streams reuse TCP connections from the shared session
+- Credentials dropped on a cross-origin redirect, kept on a same-origin one
+- 503 retryable with `Retry-After` forwarded, 403 fatal, connect timeout
+- Repeated response headers joined
 
 ## Reading the results
 

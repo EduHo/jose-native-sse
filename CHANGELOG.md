@@ -5,6 +5,127 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0]
+
+### Added
+
+- **The `open` event carries the response:** `statusCode` and `headers`
+  (names lowercased on every transport, repeated headers joined with ", ").
+  Useful for request ids, rate-limit headers or server version. Android now
+  joins repeated headers instead of keeping only the last one.
+- **HTTP 204 stops the stream**, as the SSE spec defines: it fails with
+  `HTTP_ERROR` (status 204, not retryable) instead of opening, receiving an
+  empty body and reconnecting in a loop.
+- **The response `Content-Type` is validated.** Anything other than
+  `text/event-stream` (parameters allowed; a missing header is accepted) fails
+  the stream with the new `INVALID_CONTENT_TYPE` code, without reconnecting or
+  parsing the body — typically a captive portal or proxy error page served with
+  200. Opt out with `validateContentType: false`. **This can affect servers
+  that send the wrong type today.** `SseErrorCode` gains the new member, so an
+  exhaustive `switch` over it needs a new case.
+- **`Retry-After` is honoured** on retryable HTTP errors (429, 503, …), on
+  every transport. Seconds and HTTP-date forms are accepted. The delay takes
+  precedence over `retry:` and the reconnect policy for that one attempt, is
+  clamped to [`minReconnectDelayMs`, `maxReconnectDelayMs`], is jittered upward
+  only, and also holds back the reconnect normally made when the network comes
+  back. It is exposed as `SseError.retryAfterMs`. Opt out with
+  `respectRetryAfter: false`. `parseRetryAfter` is exported. The native modules
+  forward the raw header in a new optional `retryAfter` field of `sse_error`.
+
+### Fixed
+
+- **iOS: crash when a stream closed while the server was ending it.** The
+  connection's callbacks were cleared from the module's queue while URLSession
+  could be calling them on its delegate queue; the unsynchronised closure
+  access over-released one (`EXC_BAD_ACCESS` in `didCompleteWithError`). Found
+  by the new on-device churn benchmark. Callbacks are now read and written
+  under the connection's lock.
+- **Android: a 6th concurrent stream to the same host never opened.** OkHttp's
+  default dispatcher runs 5 async calls per host and queues the rest until one
+  finishes, which an SSE call never does. The shared client now allows 64 per
+  host (256 total), matching iOS.
+- **iOS: a same-origin redirect no longer drops `Authorization`.** URLSession
+  strips it from every redirected request, so an endpoint behind a redirect as
+  small as a trailing slash answered 401 on iOS while working on Android. It is
+  now restored when the redirect stays on the same origin (cross-origin
+  redirects still drop it, along with `Cookie` and `Proxy-Authorization`).
+- **A 5xx response no longer ends the stream on the native transport.** iOS and
+  Android flagged every non-2xx status as fatal, so a 502/503 during a deploy
+  moved the stream to `failed` for good — while the fetch and XHR transports
+  retried the same response. Every transport now follows one rule: 4xx is
+  fatal except **408 and 429**, which are retried along with all 5xx. The rule
+  is applied in JS too, so apps still running an older native build get it.
+- **`PARSE_ERROR` no longer reconnects.** It was documented as report-only, but
+  the stream was torn down and re-opened — and on the native transport the old
+  connection was never disconnected, so it kept streaming in the background.
+  The error is still reported; the stream now stays open and keeps delivering
+  the events that follow.
+- Scheduling any reconnect now releases the current connection first, and the
+  native modules drop a connection's entry on every error, not just fatal ones.
+- `useNativeSSE` resets `lastMessage`, `lastBatch`, `lastError` and `metrics`
+  when the `url` changes, instead of showing the previous stream's values.
+- Corrected JSDoc that contradicted the behaviour: `autoConnect` defaults to
+  `true`, `transport: 'auto'` prefers streaming fetch over XHR, and
+  `transport: 'fetch'` throws rather than falling back.
+- `jest.setup.ts` is no longer compiled into `lib/typescript`.
+
+### Changed
+
+- **Less JS work per event.** With `staleTimeoutMs` set, every chunk used to
+  clear and re-arm a timer (two native timer calls); it now only stamps the
+  time and the timer re-arms itself on expiry, halving the per-event cost of a
+  token stream (2.2 → 1.0 µs interpreted). The parser accumulates `data:` in a
+  string instead of an array joined per event, and parsed events reach
+  dispatch without an intermediate object: 7–25% less per event. The three
+  transports share one parser factory.
+- **Native events use typed TurboModule emitters.** The spec declares
+  `onOpen`, `onChunk`, `onError` and `onClose` as codegen `EventEmitter`s; iOS
+  emits through `NativeNativeSseSpecBase` (the module no longer subclasses
+  `RCTEventEmitter` on the New Architecture) and Android through the generated
+  `emitOn…` methods. Events go to the module's own subscribers instead of the
+  global `RCTDeviceEventEmitter`, payload types come from the spec, and there
+  is no listener count left to drop events. The legacy bridge (RN 0.76–0.81
+  with the New Architecture off) keeps the `sse_*` events through
+  `NativeEventEmitter`. No API change for apps; a rebuild regenerates codegen.
+- **`persistLastEventId` writes are throttled.** Every event with an `id:` used
+  to cost one `storageAdapter.setItem` call, hundreds a second on a token
+  stream. Now the first new ID is written at once and later ones collapse into
+  one write of the newest per `persistLastEventIdThrottleMs` (new option,
+  default 1000; `0` restores a write per ID). Writes are serialised, so an
+  older ID can no longer land after a newer one, and pending IDs are written
+  at once on close, pause and a dropped connection. After a crash the stored ID
+  can be up to one interval behind, so those events may be replayed.
+- **iOS: one shared `URLSession` for every stream.** Each connection is now the
+  delegate of its own task (`URLSessionTask.delegate`) instead of owning a
+  session, so streams share one connection pool: 20 sequential streams that end
+  normally now use 2 TCP connections instead of 21, and concurrent streams can
+  share HTTP/2 connections and TLS sessions. The per-host connection cap is
+  raised to 64 — at the iOS default of 4, a fifth long-lived stream to the same
+  host would never open.
+- **Tests: `npm run stress:ios`** builds the shipped Swift transport for macOS
+  and drives it over real sockets (UTF-8 splits, concurrency, disconnect,
+  connection reuse, redirects, errors, headers), mirroring the Android JVM suite.
+- Tooling: TypeScript 6.0, Jest 30, ESLint 10 with a flat config
+  (`eslint.config.mjs`, using `typescript-eslint` and `eslint-plugin-react-hooks`
+  7), react-native-builder-bob 0.44, React Native 0.88.2 / React 19.3.1 for
+  development. `eslint-plugin-react` was dropped: the library has no JSX and
+  the plugin does not support ESLint 10. CI actions moved to v7.
+
+## [0.3.1]
+
+### Changed
+
+- **Built and verified against Expo SDK 58 / React Native 0.88 / React 19.3.**
+  The library's own minimums (`react-native >=0.76`, `react >=18.2`) are
+  unchanged.
+- **Android: compatible with AGP 9.** `kotlin-android` is now applied only when
+  AGP's built-in Kotlin is off (AGP 8, or `android.builtInKotlin=false`, which
+  the RN 0.88 and Expo 58 templates still set). Apps that turn built-in Kotlin
+  on no longer fail with "Cannot add extension with name 'kotlin'". Default
+  `compileSdk` is now 37 and Kotlin 2.2.0, matching RN 0.88.
+- **Building the library needs Node 22.13+, 24.3+ or 26+**, following RN 0.88.
+  This affects contributors only; apps are unaffected.
+
 ## [0.3.0]
 
 A security and correctness release. Two of the fixes are data-integrity bugs that

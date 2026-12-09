@@ -69,7 +69,7 @@ class SseConnectionStressTest {
         cap.chunks.incrementAndGet()
         cap.bytes.addAndGet(byteLength)
       },
-      onError = { message, _, code, _ ->
+      onError = { message, _, code, _, _ ->
         synchronized(cap.errors) { cap.errors.add("$code: $message") }
         cap.done.countDown()
       },
@@ -212,7 +212,7 @@ class SseConnectionStressTest {
         timeoutMs = 0L,
         onOpen = { _, _ -> },
         onChunk = { _, _ -> },
-        onError = { _, _, _, _ -> latch.countDown() },
+        onError = { _, _, _, _, _ -> latch.countDown() },
         onClose = { latch.countDown() },
       )
       conn.connect()
@@ -273,7 +273,7 @@ class SseConnectionStressTest {
         timeoutMs = 0L,
         onOpen = { _, _ -> },
         onChunk = { _, _ -> },
-        onError = { _, _, _, _ -> latch.countDown() },
+        onError = { _, _, _, _, _ -> latch.countDown() },
         onClose = { latch.countDown() },
       )
       conn.connect()
@@ -336,7 +336,7 @@ class SseConnectionStressTest {
               onChunk = { _, _ ->
                 if (disconnected.get()) chunksAfterDisconnect.incrementAndGet()
               },
-              onError = { _, _, _, _ -> },
+              onError = { _, _, _, _, _ -> },
               onClose = { },
             )
             conn.connect()
@@ -358,5 +358,113 @@ class SseConnectionStressTest {
     crashes.take(3).forEach { println("[RACE] ${it::class.simpleName}: ${it.message}") }
 
     assertTrue(crashes.isEmpty(), "excepcoes sob concorrencia: ${crashes.size}")
+  }
+
+  /**
+   * 503 + Retry-After: the error is retryable and the raw header reaches JS,
+   * which owns the parsing (seconds or HTTP-date).
+   */
+  @Test
+  fun `503 with Retry-After is retryable and forwards the header`() {
+    server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "120"))
+
+    val latch = CountDownLatch(1)
+    var gotStatus: Int? = null
+    var gotFatal: Boolean? = null
+    var gotRetryAfter: String? = null
+    val conn = SseConnection(
+      streamId = "retry-after",
+      url = server.url("/events").toString(),
+      method = "GET",
+      headers = mapOf("Accept" to "text/event-stream"),
+      body = null,
+      timeoutMs = 0L,
+      onOpen = { _, _ -> },
+      onChunk = { _, _ -> },
+      onError = { _, status, _, fatal, retryAfter ->
+        gotStatus = status; gotFatal = fatal; gotRetryAfter = retryAfter
+        latch.countDown()
+      },
+      onClose = { latch.countDown() },
+    )
+    conn.connect()
+    assertTrue(latch.await(10, TimeUnit.SECONDS), "no error reported")
+
+    assertEquals(503, gotStatus)
+    assertEquals(false, gotFatal, "5xx must be retryable")
+    assertEquals("120", gotRetryAfter)
+  }
+
+  @Test
+  fun `repeated response headers are joined, not overwritten`() {
+    server.enqueue(
+      MockResponse()
+        .setResponseCode(200)
+        .setHeader("Content-Type", "text/event-stream")
+        .addHeader("Vary", "Origin")
+        .addHeader("Vary", "Accept")
+        .setBody("data: x\n\n"),
+    )
+
+    val latch = CountDownLatch(1)
+    var got: Map<String, String> = emptyMap()
+    val conn = SseConnection(
+      streamId = "headers",
+      url = server.url("/events").toString(),
+      method = "GET",
+      headers = mapOf("Accept" to "text/event-stream"),
+      body = null,
+      timeoutMs = 0L,
+      onOpen = { _, h -> got = h; latch.countDown() },
+      onChunk = { _, _ -> },
+      onError = { _, _, _, _, _ -> latch.countDown() },
+      onClose = { },
+    )
+    conn.connect()
+    assertTrue(latch.await(10, TimeUnit.SECONDS), "never opened")
+    conn.disconnect()
+
+    val vary = got.entries.first { it.key.equals("Vary", ignoreCase = true) }.value
+    assertEquals("Origin, Accept", vary)
+  }
+
+  /**
+   * OkHttp's default dispatcher runs 5 async calls per host and queues the
+   * rest until one finishes. SSE calls never finish, so stream 6 to the same
+   * server waited forever.
+   */
+  @Test
+  fun `more than five concurrent streams to one host all open`() {
+    val streams = 12
+    repeat(streams) {
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setHeader("Content-Type", "text/event-stream")
+          // Long body trickled out slowly: each response stays in progress,
+          // as a live SSE stream would.
+          .setBody("data: x\n\n".repeat(2000))
+          .throttleBody(9, 1, TimeUnit.SECONDS),
+      )
+    }
+
+    val opened = CountDownLatch(streams)
+    val conns = (1..streams).map { i ->
+      SseConnection(
+        streamId = "s$i",
+        url = server.url("/events").toString(),
+        method = "GET",
+        headers = mapOf("Accept" to "text/event-stream"),
+        body = null,
+        timeoutMs = 0L,
+        onOpen = { _, _ -> opened.countDown() },
+        onChunk = { _, _ -> },
+        onError = { _, _, _, _, _ -> },
+        onClose = { },
+      ).also { it.connect() }
+    }
+    val allOpen = opened.await(10, TimeUnit.SECONDS)
+    conns.forEach { it.disconnect() }
+    assertTrue(allOpen, "only ${streams - opened.count} of $streams streams opened")
   }
 }

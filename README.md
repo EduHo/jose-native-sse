@@ -30,9 +30,12 @@ The browser `EventSource` API does not exist in React Native. Common workarounds
 
 ## Features
 
-- Full SSE spec — `data`, `event`, `id`, `retry` fields
+- Full SSE spec — `data`, `event`, `id`, `retry` fields; HTTP 204 stops the stream
 - Auto-reconnect with **fixed** or **exponential backoff** policies
-- `Last-Event-ID` preserved across reconnects (optionally persisted to storage)
+- `Last-Event-ID` preserved across reconnects (optionally persisted to storage, with throttled writes)
+- `Retry-After` honoured on 429 / 503 and other retryable HTTP errors
+- Response `Content-Type` validated — a captive portal's HTML page fails fast instead of being parsed
+- `open` event carries the response `statusCode` and `headers`
 - POST / custom headers / request body support
 - 8-state machine — `idle → connecting → open → stale → reconnecting → paused → closed → failed`
 - `stateChange` event — fires on every state transition with `{ from, to }`
@@ -46,7 +49,8 @@ The browser `EventSource` API does not exist in React Native. Common workarounds
 - Buffer overflow protection (configurable `maxLineLength`)
 - Transport selection — native, XHR, Fetch (automatic fallback for Expo Go)
 - Full TypeScript typings
-- React Native New Architecture (TurboModules)
+- React Native New Architecture (TurboModules, typed codegen event emitters)
+- Small and fast — ~9 KB gzipped JS, no runtime dependencies, ~1 µs of JS per event ([Performance](#performance))
 
 ---
 
@@ -69,9 +73,11 @@ The browser `EventSource` API does not exist in React Native. Common workarounds
 5. [Recipes](#recipes)
 6. [TypeScript](#typescript)
 7. [New Architecture](#new-architecture)
-8. [Limits and hardening](#limits-and-hardening)
-9. [Contributing](#contributing)
-10. [License](#license)
+8. [Architecture — thin transport](#architecture--thin-transport)
+9. [Limits and hardening](#limits-and-hardening)
+10. [Performance](#performance)
+11. [Contributing](#contributing)
+12. [License](#license)
 
 ---
 
@@ -90,16 +96,17 @@ yarn add jose-native-sse
 | React Native | 0.76 (New Architecture) |
 | Expo SDK | 52 |
 | iOS deployment target | 15.1 |
-| Android `compileSdk` / `minSdk` | 36 / 24 |
-| Node (for building the library) | 20.19.4 |
+| Android `compileSdk` / `minSdk` | 37 / 24 |
+| Node (for building the library) | 22.13 / 24.3 / 26 |
 
 The numbers above are the minimums the library itself declares. Your app's own
 React Native / Expo version sets the effective values and they are usually
-higher — an Expo SDK 57 app, for instance, prebuilds with an iOS deployment
+higher — an Expo SDK 58 app, for instance, prebuilds with an iOS deployment
 target of 16.4.
 
-Verified against **Expo SDK 57** / **React Native 0.86.2** on both platforms
-(Gradle `assembleDebug` with Codegen, and `pod install` with Codegen).
+Verified against **Expo SDK 58** / **React Native 0.88.0** on both platforms
+(Gradle `assembleDebug` with Codegen on AGP 9, with and without AGP's built-in
+Kotlin, and `pod install` + simulator build with Codegen on Xcode 27).
 
 ---
 
@@ -396,6 +403,12 @@ interface SseConnectOptions {
   respectServerRetry?: boolean;
   // Honour the server's `retry:` field. Always clamped and jittered — see
   // "Server-controlled reconnect delay" below. Default: true.
+  validateContentType?: boolean;
+  // Fail (no reconnect) when Content-Type is not text/event-stream, as the
+  // SSE spec requires. A missing header is accepted. Default: true.
+  respectRetryAfter?: boolean;
+  // Honour an HTTP `Retry-After` header on a 429/503 (any retryable HTTP
+  // error). Clamped, jittered upward only. Default: true.
   minReconnectDelayMs?: number;  // floor for any delay; default: 500
   maxReconnectDelayMs?: number;  // ceiling for any delay; default: 300 000 (5 min)
 
@@ -443,6 +456,10 @@ interface SseConnectOptions {
   // Default is derived from the URL — `sse:last-event-id:<origin><pathname>` —
   // so two streams do not overwrite each other's resume position.
   storageAdapter?: StorageAdapter; // default: InMemoryStorageAdapter
+  persistLastEventIdThrottleMs?: number;
+  // Minimum time between storage writes. A burst of events costs one write of
+  // the newest ID; pending IDs are written at once on close, pause or a dropped
+  // connection. 0 writes every ID. Default: 1000.
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
   autoConnect?:        boolean;              // default: true
@@ -536,6 +553,45 @@ so scheduling it as-is synchronises the whole fleet onto one instant.
 Set `respectServerRetry: false` to ignore the field entirely and always use your
 own policy.
 
+#### Responses that stop the stream
+
+Two rules from the SSE spec, applied the same way on every transport:
+
+- **`204 No Content` means "stop reconnecting".** The stream moves to `failed`
+  with an `HTTP_ERROR` (status 204, `retryable: false`) and `onFatalError`
+  fires. Use it server-side to retire clients cleanly.
+- **A `Content-Type` other than `text/event-stream` fails the stream** with
+  `INVALID_CONTENT_TYPE`, without reconnecting and without parsing the body.
+  On mobile this is usually a captive portal, a login page or a proxy error
+  served with status 200. Parameters (`; charset=utf-8`) are fine, and a
+  response with no Content-Type at all is still accepted. For a server that
+  sends the wrong type and cannot be fixed, pass `validateContentType: false`.
+
+#### `Retry-After` on error responses
+
+When a retryable HTTP error (typically **429** or **503**) carries a
+`Retry-After` header, the next reconnect waits that long. Both forms are
+accepted: seconds (`Retry-After: 120`) and an HTTP-date. Every transport —
+native, fetch and XHR — reads it.
+
+- It **takes precedence** over `retry:` and the reconnect policy, for that one
+  attempt only. Later reconnects go back to the usual delay.
+- It is clamped to [`minReconnectDelayMs`, `maxReconnectDelayMs`], like `retry:`.
+- Jitter is **upward only** (0–20 %): reconnecting before the time the server
+  named is what it asked clients not to do.
+- The immediate reconnect normally made when the network comes back waits for
+  the remainder of the period too. An explicit `reconnect()` does not wait.
+- The delay is exposed as `error.retryAfterMs`, for a "retry in N s" message.
+- A fatal response (e.g. 404) ignores the header: there is no next attempt.
+
+```ts
+sse.onerror = (e) => {
+  if (e.retryAfterMs) showBanner(`Server busy — retrying in ${Math.ceil(e.retryAfterMs / 1000)}s`);
+};
+```
+
+Set `respectRetryAfter: false` to ignore the header.
+
 #### Network observer interface
 
 ```ts
@@ -623,10 +679,17 @@ SSE_STATE.FAILED       // 'failed'       — max retries exhausted; no further r
 
 ```ts
 sse.onopen = (e: SseOpenEvent) => {
-  // e.type   → 'open'
-  // e.origin → the stream URL
+  // e.type       → 'open'
+  // e.origin     → the stream URL
+  // e.statusCode → HTTP status of the response (2xx)
+  // e.headers    → response headers, names lowercased
+  console.log('request id', e.headers['x-request-id']);
 };
 ```
+
+Header names are lowercased on every transport, and a header sent more than
+once is joined with `", "`, so the same lookup works on iOS, Android, fetch and
+XHR. Fires again on every successful reconnect, with that response's headers.
 
 #### `onmessage` / `'message'`
 
@@ -650,6 +713,7 @@ sse.onerror = (e: SseErrorEvent) => {
   // e.statusCode → HTTP status (HTTP_ERROR only)
   // e.timestamp  → Date.now() at the time of error
   // e.retryable  → true if the library will reconnect automatically
+  // e.retryAfterMs → delay from the server's Retry-After header, when sent
 };
 ```
 
@@ -709,9 +773,10 @@ sse.addEventListener('update', (e: SseMessageEvent) => {
 ```ts
 type SseErrorCode =
   | 'NETWORK_ERROR'        // TCP / DNS failure — retryable
-  | 'HTTP_ERROR'           // Non-2xx status — fatal for 4xx, retryable for 5xx
+  | 'HTTP_ERROR'           // Non-2xx status, or 204 — fatal for 204 and 4xx (except 408/429), retryable for 5xx
   | 'TIMEOUT_ERROR'        // Request timed out or stale connection — retryable
-  | 'PARSE_ERROR'          // Line/event/id limit exceeded — retryable
+  | 'PARSE_ERROR'          // Line/event/id limit exceeded — reported, stream stays open
+  | 'INVALID_CONTENT_TYPE' // Response is not text/event-stream — fatal
   | 'INVALID_URL'          // URL could not be parsed — fatal
   | 'MAX_RETRIES_EXCEEDED' // Reconnect limit reached — fatal
   | 'ABORTED';             // Cancelled by pause() / close() — no reconnect
@@ -1125,6 +1190,8 @@ sse.onerror = (e) => {
 ```
 
 The timer resets on every received chunk, including heartbeat comments (`: ping\n\n`).
+Keeping it on is cheap: a chunk only records the time, and the timer re-arms
+itself when it expires, so a token stream does not pay for a timer per chunk.
 
 ---
 
@@ -1160,6 +1227,16 @@ const sse = new NativeSSE('https://api.example.com/stream', {
   storageKey: 'my-stream:last-event-id',
 });
 ```
+
+Writes are throttled: the first new ID is stored at once, and IDs arriving in
+the next `persistLastEventIdThrottleMs` (default 1000) collapse into one write
+of the newest. A token stream sending hundreds of events a second therefore
+costs about one AsyncStorage write a second, not hundreds. Pending IDs are
+written straight away when the stream closes, pauses (including on background
+with `pauseOnBackground`) or loses its connection. If the app is killed in
+between, the stored ID can be up to one interval behind and the server replays
+those events, so handlers should tolerate a duplicate, as SSE's at-least-once
+delivery already requires.
 
 ---
 
@@ -1259,6 +1336,9 @@ import {
   AppLifecycleManager,
   NetworkMonitor,
   SseParser,
+  computeDelay,      // see Reconnect helpers
+  resolvePolicy,
+  parseRetryAfter,   // Retry-After header → milliseconds, or null
 } from 'jose-native-sse';
 ```
 
@@ -1278,6 +1358,13 @@ C++ / ObjC++ / Kotlin bridge at build time. The JS layer resolves the module
 through `TurboModuleRegistry`, which falls back to the legacy `NativeModules`
 registry on RN versions that still have one.
 
+Native events use codegen's typed emitters (`onOpen`, `onChunk`, `onError`,
+`onClose` in the spec): each is delivered to this module's own subscribers,
+with its payload type generated from the spec, instead of being broadcast on
+the global `RCTDeviceEventEmitter` and matched by name. On RN 0.76–0.81 with the
+New Architecture turned off, the module falls back to the old `sse_*` events
+through `NativeEventEmitter`; nothing changes for the app either way.
+
 The native layer is a **pure transport**: it opens the HTTP connection and
 forwards decoded text. Every SSE limit (`maxLineLength`, `maxEventSize`,
 `maxIdLength`) is enforced by `SseParser` in JS, so those options never cross the
@@ -1293,7 +1380,7 @@ bridge.
   │  URLSession / OkHttp                     │
   │  ↓ raw UTF-8 bytes                       │
   │  onChunk(text, byteLength)               │
-  │  ↓ sse_chunk event to JS bridge          │
+  │  ↓ onChunk typed TurboModule event       │
   └──────────────────────────────────────────┘
                       ↓
   JavaScript (all transports share this path)
@@ -1306,6 +1393,12 @@ bridge.
   │  • maxLineLength overflow protection     │
   └──────────────────────────────────────────┘
 ```
+
+On iOS every stream shares one `URLSession` (each connection is its own
+task's delegate), so streams reuse TCP connections, TLS sessions and HTTP/2.
+On Android every stream shares one `OkHttpClient`. Both allow 64 concurrent
+streams per host: the platform defaults (4 on iOS, 5 on Android) would leave
+any further long-lived stream to the same host waiting forever.
 
 ---
 
@@ -1322,7 +1415,7 @@ notices them.
 | `maxEventSize` | 4 MB | One event's accumulated `data:`. Without it, a server that never sends a blank line grows the buffer without limit. |
 | `maxIdLength` | 1024 | `id:`, which is echoed back in the `Last-Event-ID` header on every reconnect. |
 | `minReconnectDelayMs` | 500 | The floor on any reconnect delay, including one the server asked for via `retry:`. |
-| `maxReconnectDelayMs` | 5 min | The ceiling on the same. |
+| `maxReconnectDelayMs` | 5 min | The ceiling on the same, and on a `Retry-After` header. |
 | `xhrMaxBufferBytes` | 4 MB | How much the XHR fallback may accumulate in `responseText` before force-reconnecting to release it. |
 
 Beyond the configurable limits:
@@ -1343,6 +1436,55 @@ Beyond the configurable limits:
 What this does **not** do: certificate pinning, and any validation of event
 payloads. Treat `event.data` as untrusted input — parse it defensively, and never
 feed it to anything that evaluates code.
+
+---
+
+## Performance
+
+Measured with the on-device benchmark in [`stress/bench/`](./stress/bench/README.md):
+the example app in **Release** with Hermes, against an SSE server on the same
+machine, so the figures are the library's own cost with no network in the way.
+Simulator and emulator CPU is the host Mac's, so compare rows with each other
+rather than reading them as phone battery figures.
+
+**Realistic loads** — native transport:
+
+| Load | Latency p50 / p99 | App CPU | Memory |
+|---|---|---|---|
+| 100 events/s | 1 / 2 ms (iOS) | 4–5 % | +3 MB |
+| LLM tokens, 60/s | 1 / 2 ms (iOS) | 3 % | no growth |
+| 10 streams × 20/s | 1 / 7 ms (iOS) | 5 % | no growth |
+| Open → first event | 1 ms (iOS), 6 ms (Android) | — | — |
+
+At these rates the JS thread stays free (event-loop lag equals the idle
+baseline). Batch mode adds the batching interval (~20 ms here) to latency in
+exchange for fewer renders.
+
+**Bursts** — events sent as fast as the socket allows:
+
+| | iOS native | iOS XHR | Android native | Android XHR |
+|---|---|---|---|---|
+| 256 B events | ~500 000 /s | 35 000 /s | 67 000 /s | 16 000 /s |
+| 64 KB events | ~460 MB/s | 8 MB/s | 11–15 MB/s | 3.5–4.4 MB/s |
+| Memory during the burst | | | +10 MB | +28 MB |
+
+The native transport is 3–60× faster than the XHR fallback and uses less
+memory: XHR keeps the whole response in `responseText` and has to reconnect
+to release it. Opening and closing streams in a loop (~1 900 cycles/s on iOS)
+leaves the JS heap where it started.
+
+**JS cost per event** (`stress/bench/js/`, Node without JIT as a stand-in for
+Hermes): 0.75 µs for a small event, 1.0 µs for a token event, including
+parsing, metrics and dispatch to the listener.
+
+**Size in the app:**
+
+| | Size |
+|---|---|
+| JavaScript | 30 KB minified, 9 KB gzipped, 56 KB Hermes bytecode |
+| iOS native | ~70 KB (Swift transport, module and generated codegen) |
+| Android native | ~25 KB dex before R8, plus ~5 KB of JNI glue |
+| Dependencies | none at runtime (AsyncStorage and NetInfo are optional peers) |
 
 ---
 
@@ -1369,11 +1511,24 @@ suite stays a statement about intended behaviour.
 ```sh
 npm run stress          # boots the server, runs the JS scenarios, shuts it down
 npm run stress:android  # the Kotlin transport, via MockWebServer on the JVM
+npm run stress:ios      # the Swift transport, built for macOS (STRESS_TSAN=1 for ThreadSanitizer)
 ```
 
-The Android half matters because the UTF-8 defect it covers only exists in the
-interaction between OkHttp's read buffer and Kotlin's decoder — it cannot be
-observed from JS. See [stress/README.md](./stress/README.md).
+The native halves matter because some defects only exist inside the transport
+— the UTF-8 one, for instance, lives in the interaction between OkHttp's read
+buffer and Kotlin's decoder and cannot be observed from JS. See
+[stress/README.md](./stress/README.md).
+
+### Benchmarks
+
+```sh
+bash stress/bench/js/build.sh && node --jitless stress/bench/js/pipeline.mjs   # JS cost per event
+node stress/bench/run.mjs --platform ios                                        # on-device, see below
+```
+
+The on-device benchmark needs the example app built in Release with
+`EXPO_PUBLIC_BENCH=1`; [stress/bench/README.md](./stress/bench/README.md) has
+the steps for both platforms.
 
 ### Running the example app
 
@@ -1393,9 +1548,15 @@ Before opening a PR: all tests must pass, new features need tests, follow the ex
 
 ## Changelog
 
-See [CHANGELOG.md](./CHANGELOG.md). **0.3.0** is a security and correctness
-release with breaking changes — read the *Changed — breaking* section before
-upgrading.
+See [CHANGELOG.md](./CHANGELOG.md).
+
+- **0.4.0** validates the response `Content-Type` by default: a server that
+  sends something other than `text/event-stream` now fails with
+  `INVALID_CONTENT_TYPE` (opt out with `validateContentType: false`), and
+  `SseErrorCode` gains that member. A native rebuild is needed for the typed
+  event emitters.
+- **0.3.0** is a security and correctness release with breaking changes — read
+  its *Changed — breaking* section before upgrading.
 
 ---
 

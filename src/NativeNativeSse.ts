@@ -8,8 +8,12 @@
  * module name passed to TurboModuleRegistry must equal the native module name.
  */
 
-import type { TurboModule } from 'react-native';
+import type { CodegenTypes, TurboModule } from 'react-native';
 import { TurboModuleRegistry } from 'react-native';
+
+// Codegen before RN 0.79 only recognises an emitter by the bare name
+// `EventEmitter`, not the qualified `CodegenTypes.EventEmitter`.
+type EventEmitter<T> = CodegenTypes.EventEmitter<T>;
 
 /** Options forwarded verbatim from JS to native on each connect() call. */
 export type ConnectOptions = {
@@ -30,14 +34,47 @@ export type ConnectOptions = {
   timeout: number;
 };
 
+// ── Event payloads ──────────────────────────────────────────────────────────
+// Every event carries the `streamId` it belongs to; JS routes on it.
+
+/** The response arrived with a 2xx status: the stream is open. */
+export type OpenEvent = {
+  streamId: string;
+  statusCode: number;
+  /** Response headers; repeated headers joined with ", ". */
+  headers: { [key: string]: string };
+};
+
+/** Raw UTF-8 text from the network. SSE parsing happens in JS. */
+export type ChunkEvent = {
+  streamId: string;
+  chunk: string;
+  /** UTF-8 byte length of `chunk`, counted natively. */
+  byteLength: number;
+};
+
+/** The connection failed or ended with an error. Always terminal for this id. */
+export type ErrorEvent = {
+  streamId: string;
+  message: string;
+  /** One of `SseErrorCode`. */
+  errorCode: string;
+  /** True when reconnecting cannot help (e.g. 4xx, invalid URL). */
+  isFatal: boolean;
+  statusCode?: number;
+  /** Raw `Retry-After` response header, when the server sent one. */
+  retryAfter?: string;
+};
+
+/** The server ended the response normally. */
+export type CloseEvent = {
+  streamId: string;
+};
+
 export interface Spec extends TurboModule {
   /**
-   * Open an SSE stream identified by `streamId`.
-   * Events are emitted through the NativeEventEmitter:
-   *   sse_open    – connection established
-   *   sse_message – parsed SSE event
-   *   sse_error   – transport or protocol error
-   *   sse_close   – server closed the stream
+   * Open an SSE stream identified by `streamId`. Its events arrive on
+   * `onOpen`, `onChunk`, `onError` and `onClose`.
    */
   connect(streamId: string, url: string, options: ConnectOptions): void;
 
@@ -47,7 +84,15 @@ export interface Spec extends TurboModule {
   /** Close all open streams (called on app background / unmount). */
   disconnectAll(): void;
 
-  // Required by RCTEventEmitter subscription tracking.
+  // ── Typed events (New Architecture) ───────────────────────────────────────
+  readonly onOpen:  EventEmitter<OpenEvent>;
+  readonly onChunk: EventEmitter<ChunkEvent>;
+  readonly onError: EventEmitter<ErrorEvent>;
+  readonly onClose: EventEmitter<CloseEvent>;
+
+  // Legacy-architecture fallback (RN 0.76–0.81 with the bridge): there the
+  // module emits sse_open / sse_chunk / sse_error / sse_close through
+  // RCTEventEmitter / RCTDeviceEventEmitter, which needs these two methods.
   addListener(eventName: string): void;
   removeListeners(count: number): void;
 }

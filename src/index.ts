@@ -46,3 +46,4 @@ export type { ParsedEvent, SseParserOptions } from './SseParser';
 
 // ─── Reconnect helpers ────────────────────────────────────────────────────────
 export { computeDelay, resolvePolicy } from './reconnect';
+export { parseRetryAfter } from './retryAfter';

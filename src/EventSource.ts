@@ -6,6 +6,7 @@ import { NetworkMonitor } from './NetworkMonitor';
 import { StateMachine } from './StateMachine';
 import { computeDelay, resolvePolicy } from './reconnect';
 import { InMemoryStorageAdapter } from './storage';
+import { LastEventIdPersister } from './LastEventIdPersister';
 import { parseRetryAfter } from './retryAfter';
 import { SseParser } from './SseParser';
 import { CLOSED, CONNECTING, OPEN, SSE_STATE } from './types';
@@ -339,6 +340,7 @@ export class NativeSSE {
   private readonly _storageAdapter: StorageAdapter;
   private readonly _storageKey: string;
   private _storageLoaded = false;
+  private readonly _persister: LastEventIdPersister | null;
 
   // ── Metrics ─────────────────────────────────────────────────────────────────
   private _metrics: StreamMetrics = {
@@ -432,6 +434,13 @@ export class NativeSSE {
     // Scoped to the endpoint: a single shared key made concurrent streams
     // overwrite each other's resume position.
     this._storageKey     = options.storageKey ?? defaultStorageKey(url);
+    this._persister      = options.persistLastEventId
+      ? new LastEventIdPersister(
+          this._storageAdapter,
+          this._storageKey,
+          options.persistLastEventIdThrottleMs ?? 1000,
+        )
+      : null;
 
     this._sm = new StateMachine(SSE_STATE.IDLE);
 
@@ -620,11 +629,7 @@ export class NativeSSE {
     if (raw.id) {
       this._lastEventId         = raw.id;
       this._metrics.lastEventId = raw.id;
-      if (this._opts.persistLastEventId) {
-        this._storageAdapter
-          .setItem(this._storageKey, raw.id)
-          .catch(() => { /* non-fatal */ });
-      }
+      this._persister?.set(raw.id);
     }
 
     this._metrics.eventsReceived    += 1;
@@ -1130,6 +1135,9 @@ export class NativeSSE {
    *                      for this one reconnect.
    */
   private _scheduleReconnect(retryAfterMs: number | null = null): void {
+    // A dropped connection is the likeliest moment for the app to be killed
+    // next; don't leave the resume position sitting in the throttle window.
+    this._persister?.flush();
     const s = this._sm.state;
     if (
       s === SSE_STATE.CLOSED ||
@@ -1337,6 +1345,7 @@ export class NativeSSE {
   }
 
   private _cleanup(removeAll = false): void {
+    this._persister?.flush();
     if (this._reconnectTimer !== null) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;

@@ -61,6 +61,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- **`persistLastEventId` writes are throttled.** Every event with an `id:` used
+  to cost one `storageAdapter.setItem` call, hundreds a second on a token
+  stream. Now the first new ID is written at once and later ones collapse into
+  one write of the newest per `persistLastEventIdThrottleMs` (new option,
+  default 1000; `0` restores a write per ID). Writes are serialised, so an
+  older ID can no longer land after a newer one, and pending IDs are written
+  at once on close, pause and a dropped connection. After a crash the stored ID
+  can be up to one interval behind, so those events may be replayed.
 - **iOS: one shared `URLSession` for every stream.** Each connection is now the
   delegate of its own task (`URLSessionTask.delegate`) instead of owning a
   session, so streams share one connection pool: 20 sequential streams that end

@@ -450,6 +450,10 @@ interface SseConnectOptions {
   // Default is derived from the URL — `sse:last-event-id:<origin><pathname>` —
   // so two streams do not overwrite each other's resume position.
   storageAdapter?: StorageAdapter; // default: InMemoryStorageAdapter
+  persistLastEventIdThrottleMs?: number;
+  // Minimum time between storage writes. A burst of events costs one write of
+  // the newest ID; pending IDs are written at once on close, pause or a dropped
+  // connection. 0 writes every ID. Default: 1000.
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
   autoConnect?:        boolean;              // default: true
@@ -1215,6 +1219,16 @@ const sse = new NativeSSE('https://api.example.com/stream', {
   storageKey: 'my-stream:last-event-id',
 });
 ```
+
+Writes are throttled: the first new ID is stored at once, and IDs arriving in
+the next `persistLastEventIdThrottleMs` (default 1000) collapse into one write
+of the newest. A token stream sending hundreds of events a second therefore
+costs about one AsyncStorage write a second, not hundreds. Pending IDs are
+written straight away when the stream closes, pauses (including on background
+with `pauseOnBackground`) or loses its connection. If the app is killed in
+between, the stored ID can be up to one interval behind and the server replays
+those events, so handlers should tolerate a duplicate, as SSE's at-least-once
+delivery already requires.
 
 ---
 

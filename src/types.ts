@@ -268,6 +268,19 @@ export interface SseConnectOptions {
    */
   storageKey?: string;
   /**
+   * Minimum time between Last-Event-ID writes to storage, in ms.
+   *
+   * The first new ID is written at once; IDs arriving within the window are
+   * collapsed into one write of the newest. Pending IDs are written straight
+   * away when the stream closes, pauses (including on background) or drops.
+   * `0` writes every ID. Only used with `persistLastEventId`.
+   *
+   * After a crash the stored ID can be up to this much behind, so the server
+   * may replay those events: the same at-least-once delivery SSE has anyway.
+   * Default: 1000.
+   */
+  persistLastEventIdThrottleMs?: number;
+  /**
    * Honour the server's `retry:` field as the reconnect delay.
    *
    * The value is always clamped to

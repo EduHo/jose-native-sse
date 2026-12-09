@@ -2,6 +2,7 @@ package com.nativesse
 
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -67,9 +68,18 @@ internal class SseConnection(
          * No read timeout: silence is normal on an SSE stream, and zombie
          * detection belongs to the JS `staleTimeoutMs` option, which knows
          * whether events are still arriving.
+         *
+         * Own dispatcher: OkHttp's default runs at most 5 async calls per
+         * host and queues the rest until one finishes. An SSE call never
+         * finishes, so a 6th stream to the same server never started. 64
+         * matches `httpMaximumConnectionsPerHost` on iOS.
          */
         private val sharedClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
+                .dispatcher(Dispatcher().apply {
+                    maxRequests = 256
+                    maxRequestsPerHost = 64
+                })
                 .retryOnConnectionFailure(false)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)

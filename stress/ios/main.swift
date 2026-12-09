@@ -234,5 +234,39 @@ do {
     c.disconnect()
 }
 
+// ─── 8. Detach racing completion ─────────────────────────────────────────────
+
+// NativeSse.mm clears the callbacks from its own queue when JS closes a stream,
+// while URLSession may be calling them on the delegate queue because the
+// server ended the response at the same moment. Unsynchronised, that crashed
+// with EXC_BAD_ACCESS under rapid open/close. Run with STRESS_TSAN=1 to have
+// the Thread Sanitizer flag the race itself, not only a lucky crash.
+print("Detach racing completion")
+do {
+    let moduleQueue = DispatchQueue(label: "module")
+    let cycles = 300
+    let finished = Box(0)
+    for _ in 0 ..< cycles {
+        let settled = DispatchSemaphore(value: 0)
+        let c = make("/once")
+        let detach = {
+            moduleQueue.async {
+                c.onOpen = nil; c.onChunk = nil; c.onError = nil; c.onClose = nil
+                c.disconnect()
+                settled.signal()
+            }
+        }
+        // Detach as early as possible: /once sends its body and ends the
+        // response right after the headers, so completion is in flight.
+        c.onOpen = { _, _ in detach() }
+        c.onChunk = { _, _ in }
+        c.onClose = { finished.mutate { $0 += 1 } }
+        c.onError = { _, _, _, _, _ in detach() }
+        c.connect()
+        _ = wait(settled, 5)
+    }
+    check(true, "\(cycles) detach/complete races without a crash (\(finished.value) closes seen)")
+}
+
 print(failures == 0 ? "\nAll iOS transport checks passed." : "\n\(failures) check(s) FAILED.")
 exit(failures == 0 ? 0 : 1)

@@ -26,13 +26,35 @@ public final class SseConnectionSwift: NSObject {
 
     public let streamId: String
 
-    // Callbacks set by NativeSse.mm before connect() is called.
-    public var onOpen:  ((Int, [String: String]) -> Void)?
+    // Callbacks set by NativeSse.mm before connect(), and cleared by it from
+    // its own queue on disconnect while URLSession may be calling them on the
+    // delegate queue. An unsynchronised read and write of a Swift closure
+    // property is a data race that over-releases the closure: it crashed under
+    // rapid open/close (EXC_BAD_ACCESS in didCompleteWithError). Every access
+    // goes through the lock; callers get a retained copy and call it unlocked.
+    private var _onOpen:  ((Int, [String: String]) -> Void)?
+    private var _onChunk: ((String, Int) -> Void)?
+    private var _onError: ((String, Int, String, Bool, String?) -> Void)?
+    private var _onClose: (() -> Void)?
+
+    public var onOpen: ((Int, [String: String]) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onOpen }
+        set { lock.lock(); _onOpen = newValue; lock.unlock() }
+    }
     /// Parameters: (decodedText, byteLength)
-    public var onChunk: ((String, Int) -> Void)?
+    public var onChunk: ((String, Int) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onChunk }
+        set { lock.lock(); _onChunk = newValue; lock.unlock() }
+    }
     /// Parameters: (message, statusCode or -1, errorCode, isFatal, Retry-After header or nil)
-    public var onError: ((String, Int, String, Bool, String?) -> Void)?
-    public var onClose: (() -> Void)?
+    public var onError: ((String, Int, String, Bool, String?) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onError }
+        set { lock.lock(); _onError = newValue; lock.unlock() }
+    }
+    public var onClose: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onClose }
+        set { lock.lock(); _onClose = newValue; lock.unlock() }
+    }
 
     // MARK: Private configuration
 

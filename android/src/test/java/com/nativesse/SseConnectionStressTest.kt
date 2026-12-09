@@ -427,4 +427,44 @@ class SseConnectionStressTest {
     val vary = got.entries.first { it.key.equals("Vary", ignoreCase = true) }.value
     assertEquals("Origin, Accept", vary)
   }
+
+  /**
+   * OkHttp's default dispatcher runs 5 async calls per host and queues the
+   * rest until one finishes. SSE calls never finish, so stream 6 to the same
+   * server waited forever.
+   */
+  @Test
+  fun `more than five concurrent streams to one host all open`() {
+    val streams = 12
+    repeat(streams) {
+      server.enqueue(
+        MockResponse()
+          .setResponseCode(200)
+          .setHeader("Content-Type", "text/event-stream")
+          // Long body trickled out slowly: each response stays in progress,
+          // as a live SSE stream would.
+          .setBody("data: x\n\n".repeat(2000))
+          .throttleBody(9, 1, TimeUnit.SECONDS),
+      )
+    }
+
+    val opened = CountDownLatch(streams)
+    val conns = (1..streams).map { i ->
+      SseConnection(
+        streamId = "s$i",
+        url = server.url("/events").toString(),
+        method = "GET",
+        headers = mapOf("Accept" to "text/event-stream"),
+        body = null,
+        timeoutMs = 0L,
+        onOpen = { _, _ -> opened.countDown() },
+        onChunk = { _, _ -> },
+        onError = { _, _, _, _, _ -> },
+        onClose = { },
+      ).also { it.connect() }
+    }
+    val allOpen = opened.await(10, TimeUnit.SECONDS)
+    conns.forEach { it.disconnect() }
+    assertTrue(allOpen, "only ${streams - opened.count} of $streams streams opened")
+  }
 }

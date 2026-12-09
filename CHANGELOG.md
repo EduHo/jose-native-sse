@@ -34,6 +34,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **iOS: crash when a stream closed while the server was ending it.** The
+  connection's callbacks were cleared from the module's queue while URLSession
+  could be calling them on its delegate queue; the unsynchronised closure
+  access over-released one (`EXC_BAD_ACCESS` in `didCompleteWithError`). Found
+  by the new on-device churn benchmark. Callbacks are now read and written
+  under the connection's lock.
+- **Android: a 6th concurrent stream to the same host never opened.** OkHttp's
+  default dispatcher runs 5 async calls per host and queues the rest until one
+  finishes, which an SSE call never does. The shared client now allows 64 per
+  host (256 total), matching iOS.
 - **iOS: a same-origin redirect no longer drops `Authorization`.** URLSession
   strips it from every redirected request, so an endpoint behind a redirect as
   small as a trailing slash answered 401 on iOS while working on Android. It is

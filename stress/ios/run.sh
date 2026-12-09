@@ -9,7 +9,11 @@ OUT="$(mktemp -d)"
 trap 'kill "${SERVER_PID:-}" 2>/dev/null || true; rm -rf "$OUT"' EXIT
 
 # macOS 12 = the URLSession feature level of the iOS 15.1 deployment target.
-xcrun swiftc -O -target "$(uname -m)-apple-macos12" \
+# STRESS_TSAN=1 builds with the Thread Sanitizer, which reports data races
+# between the delegate queue and the caller even when they do not crash.
+SAN=()
+[[ "${STRESS_TSAN:-}" == "1" ]] && SAN=(-sanitize=thread)
+xcrun swiftc -O ${SAN[@]+"${SAN[@]}"} -target "$(uname -m)-apple-macos12" \
   -module-name jose_native_sse \
   "$ROOT/ios/SseConnection.swift" "$ROOT/stress/ios/main.swift" \
   -o "$OUT/harness"
@@ -21,4 +25,4 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 
-STRESS_PORT="$PORT" "$OUT/harness"
+TSAN_OPTIONS="suppressions=$ROOT/stress/ios/tsan.supp ${TSAN_OPTIONS:-}" STRESS_PORT="$PORT" "$OUT/harness"

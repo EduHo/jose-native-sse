@@ -10,9 +10,9 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -30,14 +30,14 @@ jobs:
       id-token: write   # the OIDC credential npm authenticates with
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # No `registry-url` on purpose. It makes setup-node write an .npmrc
       # containing `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}`, and
       # with no such variable that resolves to an empty token — npm then
       # considers itself unauthenticated and fails with ENEEDAUTH before OIDC is
       # ever attempted. The registry comes from publishConfig in package.json.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm

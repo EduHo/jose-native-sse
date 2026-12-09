@@ -86,7 +86,6 @@ describe('transport option – routing', () => {
     expect(mockNativeConnect).not.toHaveBeenCalled();
     expect(mockFetch).not.toHaveBeenCalled();
     sse.close();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     delete (global as any).XMLHttpRequest;
   });
 

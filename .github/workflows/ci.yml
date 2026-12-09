@@ -12,9 +12,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -23,7 +23,7 @@ jobs:
         run: npm ci
 
       - name: Lint
-        run: npx eslint "src/**/*.ts" "__tests__/**/*.ts" "__mocks__/**/*.ts"
+        run: npm run lint
 
       - name: Typecheck
         run: npm run typecheck
@@ -32,7 +32,7 @@ jobs:
         run: npm test -- --coverage --coverageReporters=text-summary --coverageReporters=lcov
 
       - name: Upload coverage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: coverage-report

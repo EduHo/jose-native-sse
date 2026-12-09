@@ -381,6 +381,8 @@ export interface SseMessageEvent {
 }
 
 /** V2 structured error (superset of V1 shape). */
+// Kept as an interface (not a type alias) so consumers can still augment it.
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type
 export interface SseErrorEvent extends SseError {
   // Inherits: code, message, statusCode?, timestamp, retryable
 }

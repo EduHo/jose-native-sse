@@ -32,7 +32,8 @@
     "prepare": "bob build && npm run build:plugin",
     "stress": "node stress/run.mjs",
     "stress:server": "node stress/server.mjs",
-    "stress:android": "cd example-expo/android && ./gradlew :jose-native-sse:testDebugUnitTest"
+    "stress:android": "cd example-expo/android && ./gradlew :jose-native-sse:testDebugUnitTest",
+    "stress:ios": "bash stress/ios/run.sh"
   },
   "keywords": [
     "react-native",

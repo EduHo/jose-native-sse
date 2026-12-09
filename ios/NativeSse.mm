@@ -91,12 +91,12 @@ RCT_EXPORT_MODULE(NativeNativeSse)
       }];
     };
 
-    conn.onError = ^(NSString *message, NSInteger statusCode, NSString *errorCode, BOOL isFatal) {
+    conn.onError = ^(NSString *message, NSInteger statusCode, NSString *errorCode, BOOL isFatal, NSString * _Nullable retryAfter) {
       __strong NativeSse *s = weakSelf; if (!s) return;
-      [s sendError:streamId message:message statusCode:statusCode errorCode:errorCode isFatal:isFatal];
-      if (isFatal) {
-        dispatch_async(s->_queue, ^{ [s->_connections removeObjectForKey:streamId]; });
-      }
+      [s sendError:streamId message:message statusCode:statusCode errorCode:errorCode isFatal:isFatal retryAfter:retryAfter];
+      // Every error ends this connection, fatal or not: JS reconnects under a
+      // new streamId, so keeping the entry only leaked it.
+      dispatch_async(s->_queue, ^{ [s->_connections removeObjectForKey:streamId]; });
     };
 
     conn.onClose = ^{
@@ -117,7 +117,7 @@ RCT_EXPORT_MODULE(NativeNativeSse)
 {
   NSURL *url = [NSURL URLWithString:urlStr];
   if (!url) {
-    [self sendError:streamId message:@"Invalid URL" statusCode:-1 errorCode:@"INVALID_URL" isFatal:YES];
+    [self sendError:streamId message:@"Invalid URL" statusCode:-1 errorCode:@"INVALID_URL" isFatal:YES retryAfter:nil];
     return;
   }
   NSString     *method    = options.method()        ?: @"GET";
@@ -133,7 +133,7 @@ RCT_EXPORT_METHOD(connect:(NSString *)streamId
 {
   NSURL *url = [NSURL URLWithString:urlStr];
   if (!url) {
-    [self sendError:streamId message:@"Invalid URL" statusCode:-1 errorCode:@"INVALID_URL" isFatal:YES];
+    [self sendError:streamId message:@"Invalid URL" statusCode:-1 errorCode:@"INVALID_URL" isFatal:YES retryAfter:nil];
     return;
   }
   NSString     *method    = options[@"method"]        ?: @"GET";
@@ -197,6 +197,7 @@ RCT_EXPORT_METHOD(disconnectAll)                   { [self _disconnectAllImpl]; 
        statusCode:(NSInteger)statusCode
         errorCode:(NSString *)errorCode
           isFatal:(BOOL)isFatal
+       retryAfter:(nullable NSString *)retryAfter
 {
   NSMutableDictionary *body = [@{
     @"streamId":  streamId,
@@ -205,6 +206,7 @@ RCT_EXPORT_METHOD(disconnectAll)                   { [self _disconnectAllImpl]; 
     @"isFatal":   @(isFatal),
   } mutableCopy];
   if (statusCode >= 0) body[@"statusCode"] = @(statusCode);
+  if (retryAfter.length > 0) body[@"retryAfter"] = retryAfter;
   [self sendEventWithName:@"sse_error" body:body];
 }
 

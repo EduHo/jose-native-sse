@@ -5,6 +5,78 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **The `open` event carries the response:** `statusCode` and `headers`
+  (names lowercased on every transport, repeated headers joined with ", ").
+  Useful for request ids, rate-limit headers or server version. Android now
+  joins repeated headers instead of keeping only the last one.
+- **HTTP 204 stops the stream**, as the SSE spec defines: it fails with
+  `HTTP_ERROR` (status 204, not retryable) instead of opening, receiving an
+  empty body and reconnecting in a loop.
+- **The response `Content-Type` is validated.** Anything other than
+  `text/event-stream` (parameters allowed; a missing header is accepted) fails
+  the stream with the new `INVALID_CONTENT_TYPE` code, without reconnecting or
+  parsing the body — typically a captive portal or proxy error page served with
+  200. Opt out with `validateContentType: false`. **This can affect servers
+  that send the wrong type today.** `SseErrorCode` gains the new member, so an
+  exhaustive `switch` over it needs a new case.
+- **`Retry-After` is honoured** on retryable HTTP errors (429, 503, …), on
+  every transport. Seconds and HTTP-date forms are accepted. The delay takes
+  precedence over `retry:` and the reconnect policy for that one attempt, is
+  clamped to [`minReconnectDelayMs`, `maxReconnectDelayMs`], is jittered upward
+  only, and also holds back the reconnect normally made when the network comes
+  back. It is exposed as `SseError.retryAfterMs`. Opt out with
+  `respectRetryAfter: false`. `parseRetryAfter` is exported. The native modules
+  forward the raw header in a new optional `retryAfter` field of `sse_error`.
+
+### Fixed
+
+- **iOS: a same-origin redirect no longer drops `Authorization`.** URLSession
+  strips it from every redirected request, so an endpoint behind a redirect as
+  small as a trailing slash answered 401 on iOS while working on Android. It is
+  now restored when the redirect stays on the same origin (cross-origin
+  redirects still drop it, along with `Cookie` and `Proxy-Authorization`).
+- **A 5xx response no longer ends the stream on the native transport.** iOS and
+  Android flagged every non-2xx status as fatal, so a 502/503 during a deploy
+  moved the stream to `failed` for good — while the fetch and XHR transports
+  retried the same response. Every transport now follows one rule: 4xx is
+  fatal except **408 and 429**, which are retried along with all 5xx. The rule
+  is applied in JS too, so apps still running an older native build get it.
+- **`PARSE_ERROR` no longer reconnects.** It was documented as report-only, but
+  the stream was torn down and re-opened — and on the native transport the old
+  connection was never disconnected, so it kept streaming in the background.
+  The error is still reported; the stream now stays open and keeps delivering
+  the events that follow.
+- Scheduling any reconnect now releases the current connection first, and the
+  native modules drop a connection's entry on every error, not just fatal ones.
+- `useNativeSSE` resets `lastMessage`, `lastBatch`, `lastError` and `metrics`
+  when the `url` changes, instead of showing the previous stream's values.
+- Corrected JSDoc that contradicted the behaviour: `autoConnect` defaults to
+  `true`, `transport: 'auto'` prefers streaming fetch over XHR, and
+  `transport: 'fetch'` throws rather than falling back.
+- `jest.setup.ts` is no longer compiled into `lib/typescript`.
+
+### Changed
+
+- **iOS: one shared `URLSession` for every stream.** Each connection is now the
+  delegate of its own task (`URLSessionTask.delegate`) instead of owning a
+  session, so streams share one connection pool: 20 sequential streams that end
+  normally now use 2 TCP connections instead of 21, and concurrent streams can
+  share HTTP/2 connections and TLS sessions. The per-host connection cap is
+  raised to 64 — at the iOS default of 4, a fifth long-lived stream to the same
+  host would never open.
+- **Tests: `npm run stress:ios`** builds the shipped Swift transport for macOS
+  and drives it over real sockets (UTF-8 splits, concurrency, disconnect,
+  connection reuse, redirects, errors, headers), mirroring the Android JVM suite.
+- Tooling: TypeScript 6.0, Jest 30, ESLint 10 with a flat config
+  (`eslint.config.mjs`, using `typescript-eslint` and `eslint-plugin-react-hooks`
+  7), react-native-builder-bob 0.44, React Native 0.88.2 / React 19.3.1 for
+  development. `eslint-plugin-react` was dropped: the library has no JSX and
+  the plugin does not support ESLint 10. CI actions moved to v7.
+
 ## [0.3.1]
 
 ### Changed

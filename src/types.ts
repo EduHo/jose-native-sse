@@ -36,9 +36,10 @@ export type SseState = typeof SSE_STATE[keyof typeof SSE_STATE];
 
 export type SseErrorCode =
   | 'NETWORK_ERROR'       // TCP/DNS failure
-  | 'HTTP_ERROR'          // Non-2xx HTTP status
+  | 'HTTP_ERROR'          // Non-2xx HTTP status (4xx fatal except 408/429)
   | 'TIMEOUT_ERROR'       // Request / idle timeout
   | 'PARSE_ERROR'         // Malformed SSE or buffer overflow
+  | 'INVALID_CONTENT_TYPE'// Response is not text/event-stream
   | 'INVALID_URL'         // URL could not be parsed
   | 'MAX_RETRIES_EXCEEDED'// Reconnect limit hit
   | 'ABORTED';            // Cancelled programmatically (pause/close)
@@ -52,6 +53,12 @@ export interface SseError {
   timestamp: number;
   /** Whether the library will attempt to reconnect. */
   retryable: boolean;
+  /**
+   * Delay before the next attempt, in ms, when the server sent a
+   * `Retry-After` header (after clamping to the reconnect delay bounds).
+   * Useful for "try again in N seconds" UI.
+   */
+  retryAfterMs?: number;
 }
 
 // ─── Reconnect policies ───────────────────────────────────────────────────────
@@ -256,7 +263,8 @@ export interface SseConnectOptions {
   persistLastEventId?: boolean;
   /**
    * Storage key used to persist the last event ID.
-   * Default: 'sse:last-event-id'.
+   * Default: `sse:last-event-id:<origin><path>` — scoped to the endpoint, so
+   * concurrent streams do not overwrite each other's resume position.
    */
   storageKey?: string;
   /**
@@ -271,6 +279,31 @@ export interface SseConnectOptions {
    * Default: true.
    */
   respectServerRetry?: boolean;
+  /**
+   * Reject a response whose `Content-Type` is not `text/event-stream`, as the
+   * SSE spec requires. The stream fails with `INVALID_CONTENT_TYPE` and does
+   * not reconnect.
+   *
+   * Typically this catches a captive portal, login page or proxy error page
+   * served with status 200. A response with no Content-Type at all is still
+   * accepted. Set to false for a server that sends the wrong type and cannot
+   * be fixed.
+   *
+   * Default: true.
+   */
+  validateContentType?: boolean;
+  /**
+   * Honour an HTTP `Retry-After` header on a retryable error response
+   * (typically 429 or 503) as the delay before the next reconnect.
+   *
+   * Takes precedence over `retry:` and the reconnect policy for that one
+   * attempt, and also holds back the immediate reconnect normally made when
+   * the network comes back. Clamped to [`minReconnectDelayMs`,
+   * `maxReconnectDelayMs`] and jittered upward by up to 20%, never earlier.
+   *
+   * Default: true.
+   */
+  respectRetryAfter?: boolean;
   /**
    * Floor for any reconnect delay, including one the server asked for.
    * Default: 500.
@@ -302,19 +335,20 @@ export interface SseConnectOptions {
   /**
    * Which transport to use for the SSE connection.
    *
-   * - `'auto'` (default): native TurboModule when available, XHR otherwise.
+   * - `'auto'` (default): native TurboModule when available; otherwise
+   *   streaming fetch, or XHR when the runtime has no streaming bodies.
    * - `'native'`: always use the native TurboModule (throws at runtime if absent).
    * - `'xhr'`: always use XHR — useful for Expo Go or explicit fallback testing.
    * - `'fetch'`: Fetch API + `ReadableStream.getReader()`. No `responseText`
    *   accumulation in memory, ideal for long-lived streams on RN 0.71+ / Hermes.
-   *   Falls back to XHR if `response.body` is unavailable.
+   *   Throws at construction if the runtime has no streaming bodies.
    */
   transport?: 'auto' | 'native' | 'xhr' | 'fetch';
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
   /**
-   * When false (default), connect() is called automatically in the constructor.
-   * Set to true to control connection timing manually.
+   * When true (default), connect() is called automatically in the constructor.
+   * Set to false to control connection timing manually.
    */
   autoConnect?: boolean;
   /**
@@ -366,6 +400,13 @@ export interface SseConnectOptions {
 export interface SseOpenEvent {
   type: 'open';
   origin: string;
+  /** HTTP status of the response that opened the stream (a 2xx). */
+  statusCode: number;
+  /**
+   * Response headers. Names are lowercased on every transport and repeated
+   * headers are joined with ", ", so look them up as `headers['x-request-id']`.
+   */
+  headers: Record<string, string>;
 }
 
 export interface SseStateChangeEvent {
@@ -426,6 +467,8 @@ export interface NativeErrorEvent {
   errorCode: SseErrorCode;
   /** Fatal errors: don't reconnect (e.g. HTTP 4xx, invalid URL). */
   isFatal: boolean;
+  /** Raw `Retry-After` response header, when the server sent one. */
+  retryAfter?: string;
 }
 
 export interface NativeCloseEvent {

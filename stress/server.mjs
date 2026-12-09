@@ -167,6 +167,61 @@ const routes = {
     res.write(Buffer.from(':ok\n\n', 'utf8'));
   },
 
+  /**
+   * Echoes the credentials the request arrived with, as one event. Used to
+   * prove a cross-origin redirect does not carry them along.
+   */
+  '/echo-headers': (req, res) => {
+    res.writeHead(200, SSE_HEADERS);
+    const seen = {
+      authorization: req.headers.authorization ?? null,
+      cookie: req.headers.cookie ?? null,
+    };
+    res.end(`data: ${JSON.stringify(seen)}\n\n`);
+  },
+
+  /**
+   * Redirects to /echo-headers on the *other* loopback name (127.0.0.1 ↔
+   * localhost): same machine, different origin.
+   */
+  '/redirect-cross-origin': (req, res) => {
+    const host = (req.headers.host ?? '').startsWith('localhost') ? '127.0.0.1' : 'localhost';
+    res.writeHead(302, { Location: `http://${host}:${PORT}/echo-headers` });
+    res.end();
+  },
+
+  /** Same-origin redirect control: credentials must survive this one. */
+  '/redirect-same-origin': (_req, res) => {
+    res.writeHead(302, { Location: '/echo-headers' });
+    res.end();
+  },
+
+  /** 503 with Retry-After: retryable, and the header must reach JS. */
+  '/busy': (_req, res) => {
+    res.writeHead(503, { 'Content-Type': 'text/plain', 'Retry-After': '7' });
+    res.end('busy');
+  },
+
+  /** A header sent twice: transports must join, not keep only the last. */
+  '/repeated-headers': (_req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('X-Repeat', ['a', 'b']);
+    res.writeHead(200);
+    res.end('data: x\n\n');
+  },
+
+  /** One event, then a normal end: the socket stays reusable (keep-alive). */
+  '/once': (_req, res) => {
+    res.writeHead(200, SSE_HEADERS);
+    res.end('data: once\n\n');
+  },
+
+  /** TCP connections accepted so far — lets a client prove it reuses them. */
+  '/sockets': (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(String(sockets));
+  },
+
   /** Fatal 4xx: must not be retried. */
   '/forbidden': (_req, res) => {
     res.writeHead(403, { 'Content-Type': 'text/plain' });
@@ -177,6 +232,7 @@ const routes = {
 // ─── Server ───────────────────────────────────────────────────────────────────
 
 let connections = 0;
+let sockets = 0;
 const hits = new Map();
 
 const server = http.createServer((req, res) => {
@@ -197,6 +253,8 @@ const server = http.createServer((req, res) => {
     res.end();
   });
 });
+
+server.on('connection', () => { sockets++; });
 
 // Never let Node kill a deliberately-idle SSE socket.
 server.keepAliveTimeout = 0;

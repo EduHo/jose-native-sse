@@ -75,7 +75,7 @@ export interface UseNativeSSEResult {
   lastBatch: SseMessageEvent[] | null;
   /** Most recent error. Null if no error has occurred. */
   lastError: SseErrorEvent | null;
-  /** Snapshot of stream metrics, updated on each message and state change. */
+  /** Snapshot of stream metrics, refreshed on state changes, errors and every `metricsIntervalMs`. */
   metrics: StreamMetrics;
   pause:     () => void;
   resume:    () => void;
@@ -169,8 +169,14 @@ export function useNativeSSE(
       sse.close();
       sseRef.current = null;
       setInstance(null);
+      // Without this, switching `url` kept showing the previous stream's last
+      // message, error and metrics until the new one produced its own.
+      setLastMessage(null);
+      setLastBatch(null);
+      setLastError(null);
+      setMetrics(DEFAULT_METRICS);
     };
-  }, [url, enabled, metricsIntervalMs]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [url, enabled, metricsIntervalMs]);  
 
   const pause     = useCallback(() => sseRef.current?.pause(),     []);
   const resume    = useCallback(() => sseRef.current?.resume(),    []);

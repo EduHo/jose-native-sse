@@ -35,7 +35,7 @@ export interface Spec extends TurboModule {
    * Open an SSE stream identified by `streamId`.
    * Events are emitted through the NativeEventEmitter:
    *   sse_open    – connection established
-   *   sse_message – parsed SSE event
+   *   sse_chunk   – raw UTF-8 text; SSE parsing happens in JS
    *   sse_error   – transport or protocol error
    *   sse_close   – server closed the stream
    */

@@ -69,15 +69,18 @@ class NativeSseModule(private val reactContext: ReactApplicationContext) :
                 sendEvent("sse_chunk", params)
             },
 
-            onError = { message, statusCode, errorCode, isFatal ->
+            onError = { message, statusCode, errorCode, isFatal, retryAfter ->
                 val params: WritableMap = Arguments.createMap()
                 params.putString("streamId",  streamId)
                 params.putString("message",   message)
                 params.putString("errorCode", errorCode)
                 params.putBoolean("isFatal",  isFatal)
                 if (statusCode != null) params.putInt("statusCode", statusCode)
+                if (!retryAfter.isNullOrEmpty()) params.putString("retryAfter", retryAfter)
                 sendEvent("sse_error", params)
-                if (isFatal) connections.remove(streamId)
+                // Every error ends this connection, fatal or not: JS reconnects
+                // under a new streamId, so keeping the entry only leaked it.
+                connections.remove(streamId)
             },
 
             onClose = {

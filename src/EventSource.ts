@@ -6,6 +6,7 @@ import { NetworkMonitor } from './NetworkMonitor';
 import { StateMachine } from './StateMachine';
 import { computeDelay, resolvePolicy } from './reconnect';
 import { InMemoryStorageAdapter } from './storage';
+import { parseRetryAfter } from './retryAfter';
 import { SseParser } from './SseParser';
 import { CLOSED, CONNECTING, OPEN, SSE_STATE } from './types';
 import type {
@@ -156,6 +157,73 @@ function defaultStorageKey(url: string): string {
   }
 }
 
+/**
+ * Whether an HTTP status means "do not retry".
+ *
+ * 204 is the SSE spec's way to tell a client to stop. Client errors are
+ * permanent — except 408 (Request Timeout) and 429 (Too Many
+ * Requests), which ask the client to come back later. Everything else,
+ * including 5xx during a deploy or an overloaded proxy, is transient.
+ *
+ * Decided here rather than trusted from the transport, so the native, fetch
+ * and XHR paths cannot disagree about whether a 503 ends the stream.
+ */
+export function isFatalHttpStatus(status: number): boolean {
+  // 204 No Content is the SSE spec's "stop reconnecting" signal.
+  if (status === 204) return true;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+/**
+ * Lowercase every header name and merge duplicates with ", " (RFC 9110
+ * §5.3), so the open event looks the same whichever transport produced it:
+ * iOS canonicalises names, OkHttp keeps the wire casing, fetch lowercases.
+ */
+export function normalizeHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  for (const [k, v] of Object.entries(headers)) {
+    const key = k.toLowerCase();
+    out[key] = key in out ? `${out[key]}, ${v}` : v;
+  }
+  return out;
+}
+
+/** Parse `XMLHttpRequest.getAllResponseHeaders()` (CRLF-separated `name: value`). */
+function parseRawHeaders(raw: string | null | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw) return out;
+  for (const line of raw.split(/\r?\n/)) {
+    const i = line.indexOf(':');
+    if (i <= 0) continue;
+    const key = line.slice(0, i).trim().toLowerCase();
+    const value = line.slice(i + 1).trim();
+    out[key] = key in out ? `${out[key]}, ${value}` : value;
+  }
+  return out;
+}
+
+/** Case-insensitive header lookup: OkHttp keeps the wire casing (lowercase on HTTP/2). */
+function headerValue(headers: Record<string, string> | undefined, name: string): string | undefined {
+  if (!headers) return undefined;
+  const wanted = name.toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === wanted) return headers[k];
+  }
+  return undefined;
+}
+
+/**
+ * Whether a Content-Type names an event stream. Parameters such as
+ * `; charset=utf-8` are allowed; an absent header is accepted, since a missing
+ * header is a server omission, not a different kind of response.
+ */
+export function isEventStreamContentType(value: string | undefined | null): boolean {
+  if (value == null || value.trim() === '') return true;
+  const [mediaType = ''] = value.split(';');
+  return mediaType.trim().toLowerCase() === 'text/event-stream';
+}
+
 // ─── Stream ID generator ─────────────────────────────────────────────────────
 
 let _counter = 0;
@@ -258,6 +326,9 @@ export class NativeSSE {
   // Reconnect interval sent by the server via `retry:` field.
   // Overrides the configured policy for all subsequent reconnects.
   private _serverRetryMs: number | null = null;
+  // Earliest time (epoch ms) a reconnect may start, set from an HTTP
+  // `Retry-After` header. Network-restore reconnects honour it too.
+  private _notBefore = 0;
 
   // ── Fallback transport state ─────────────────────────────────────────────────
   private _xhr: XMLHttpRequest | null = null;
@@ -470,6 +541,8 @@ export class NativeSSE {
     // User-initiated — reset the backoff counter so the next auto-reconnect
     // after a future error starts from attempt 1 again.
     this._reconnectAttempts = 0;
+    // An explicit reconnect is the caller overriding any Retry-After wait.
+    this._notBefore = 0;
 
     this._doConnect();
   }
@@ -490,14 +563,52 @@ export class NativeSSE {
   private _onOpen = (raw: NativeOpenEvent): void => {
     if (raw.streamId !== this._streamId) return;
 
+    // Both checks live here, not in each transport, so native, fetch and XHR —
+    // and native builds that predate them — all behave the same.
+
+    // SSE spec: 204 No Content is how a server tells clients to stop
+    // reconnecting. Treating it as an open stream meant an empty body, a
+    // close, and a reconnect loop against a server asking for the opposite.
+    if (raw.statusCode === 204) {
+      this._onError({
+        streamId:   raw.streamId,
+        message:    'HTTP 204 No Content — server asked the client to stop reconnecting',
+        statusCode: 204,
+        errorCode:  'HTTP_ERROR',
+        isFatal:    true,
+      });
+      return;
+    }
+
+    // SSE spec: a response that is not text/event-stream fails the connection.
+    // In practice this is a captive portal, login page or proxy error served
+    // with 200 — parsing its HTML as events would deliver garbage silently.
+    const contentType = headerValue(raw.headers, 'Content-Type');
+    if (this._opts.validateContentType !== false && !isEventStreamContentType(contentType)) {
+      this._onError({
+        streamId:   raw.streamId,
+        message:    `Unexpected Content-Type "${contentType}" (expected text/event-stream)`,
+        statusCode: raw.statusCode,
+        errorCode:  'INVALID_CONTENT_TYPE',
+        isFatal:    true,
+      });
+      return;
+    }
+
     this._transition(SSE_STATE.OPEN);
+    this._notBefore = 0;
     const wasReconnect = this._reconnectAttempts > 0;
     this._reconnectAttempts = 0;
     this._metrics.connectedAt = Date.now();
     this._resetStaleTimer();
     if (wasReconnect) this._opts.onReconnectSuccess?.();
 
-    const evt: SseOpenEvent = { type: 'open', origin: this._url };
+    const evt: SseOpenEvent = {
+      type:       'open',
+      origin:     this._url,
+      statusCode: raw.statusCode,
+      headers:    normalizeHeaders(raw.headers),
+    };
     this.onopen?.(evt);
     this._dispatch('open', evt);
   };
@@ -548,19 +659,37 @@ export class NativeSSE {
     const prev = this._sm.state;
     if (prev === SSE_STATE.CLOSED || prev === SSE_STATE.FAILED) return;
 
+    // Native builds before 0.4 flagged every non-2xx response as fatal, so a
+    // 503 during a deploy ended the stream for good. Classify from the status.
+    if (raw.errorCode === 'HTTP_ERROR' && raw.statusCode !== undefined) {
+      raw = { ...raw, isFatal: isFatalHttpStatus(raw.statusCode) };
+    }
+
+    const retryAfterMs = raw.isFatal ? null : this._acceptRetryAfter(raw.retryAfter);
+
     const err = this._buildError(raw);
+    if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
     this._metrics.lastError = err;
 
     this.onerror?.(err);
     this._dispatch('error', err);
 
+    // The parser has already dropped the offending line and resynchronised on
+    // the next line terminator, so the stream is still good. Reconnecting here
+    // used to leave the old connection streaming in the background, and would
+    // loop if the server resent the same oversized event after Last-Event-ID.
+    if (raw.errorCode === 'PARSE_ERROR') return;
+
     const s = this._sm.state;
     if (raw.isFatal) {
       this._transition(SSE_STATE.FAILED);
+      // A fatal error raised from a successful response (204, wrong
+      // Content-Type) leaves the socket open; close it.
+      this._releaseTransport();
       this._cleanup(true);
       this._opts.onFatalError?.(err);
     } else if (s !== SSE_STATE.PAUSED) {
-      this._scheduleReconnect();
+      this._scheduleReconnect(retryAfterMs);
     }
   };
 
@@ -639,10 +768,18 @@ export class NativeSSE {
       // HEADERS_RECEIVED
       if (xhr.readyState === 2) {
         if (xhr.status >= 200 && xhr.status < 300) {
-          this._onOpen({ streamId: sid, statusCode: xhr.status, headers: {} });
+          const respHeaders = parseRawHeaders(xhr.getAllResponseHeaders?.());
+          // Content-Type validation must not hinge on the bulk accessor.
+          if (!('content-type' in respHeaders)) {
+            const ct = xhr.getResponseHeader?.('Content-Type');
+            if (ct) respHeaders['content-type'] = ct;
+          }
+          this._onOpen({ streamId: sid, statusCode: xhr.status, headers: respHeaders });
+          if (sid !== this._streamId || this._sm.state !== SSE_STATE.OPEN) return;
         } else {
-          const isFatal = xhr.status >= 400 && xhr.status < 500;
+          const isFatal = isFatalHttpStatus(xhr.status);
           this._onError({
+            retryAfter: xhr.getResponseHeader('Retry-After') ?? undefined,
             streamId:  sid,
             message:   `HTTP error ${xhr.status}`,
             statusCode: xhr.status,
@@ -766,8 +903,9 @@ export class NativeSSE {
         if (sid !== this._streamId || controller.signal.aborted) return;
 
         if (response.status < 200 || response.status >= 300) {
-          const isFatal = response.status >= 400 && response.status < 500;
+          const isFatal = isFatalHttpStatus(response.status);
           this._onError({
+            retryAfter: response.headers?.get('Retry-After') ?? undefined,
             streamId:   sid,
             message:    `HTTP error ${response.status}`,
             statusCode: response.status,
@@ -777,7 +915,21 @@ export class NativeSSE {
           return;
         }
 
-        this._onOpen({ streamId: sid, statusCode: response.status, headers: {} });
+        const respHeaders: Record<string, string> = {};
+        if (typeof response.headers?.forEach === 'function') {
+          // Fetch already lowercases names and merges duplicates.
+          response.headers.forEach((value, key) => { respHeaders[key] = value; });
+        } else {
+          const ct = response.headers?.get?.('Content-Type');
+          if (ct) respHeaders['content-type'] = ct;
+        }
+        this._onOpen({
+          streamId: sid,
+          statusCode: response.status,
+          headers: respHeaders,
+        });
+        // Rejected by _onOpen (204 / wrong Content-Type): don't read the body.
+        if (controller.signal.aborted || this._sm.state !== SSE_STATE.OPEN) return;
 
         // Without a readable body the only option would be `response.text()`,
         // which never resolves for a stream that does not end — so report it
@@ -798,7 +950,7 @@ export class NativeSSE {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         try {
-          // eslint-disable-next-line no-constant-condition
+           
           while (true) {
             const { done, value } = await reader.read();
             if (sid !== this._streamId || controller.signal.aborted) break;
@@ -938,9 +1090,7 @@ export class NativeSSE {
     if (this._opts.respectServerRetry === false) return null;
     if (!Number.isFinite(ms) || ms < 0) return null;
 
-    const floor = this._opts.minReconnectDelayMs ?? 500;
-    const ceil  = this._opts.maxReconnectDelayMs ?? 300_000;
-    const clamped = Math.min(Math.max(ms, floor), Math.max(floor, ceil));
+    const clamped = this._clampDelay(ms);
 
     if (clamped !== ms && this._opts.debug) {
       console.log(
@@ -950,13 +1100,47 @@ export class NativeSSE {
     return clamped;
   }
 
-  private _scheduleReconnect(): void {
+  /** Clamp a server-chosen delay into [minReconnectDelayMs, maxReconnectDelayMs]. */
+  private _clampDelay(ms: number): number {
+    const floor = this._opts.minReconnectDelayMs ?? 500;
+    const ceil  = this._opts.maxReconnectDelayMs ?? 300_000;
+    return Math.min(Math.max(ms, floor), Math.max(floor, ceil));
+  }
+
+  /**
+   * Turn an HTTP `Retry-After` header into a reconnect delay, or null to fall
+   * back to `retry:` / the reconnect policy.
+   */
+  private _acceptRetryAfter(header: string | undefined): number | null {
+    if (this._opts.respectRetryAfter === false) return null;
+    const ms = parseRetryAfter(header);
+    if (ms === null) return null;
+    const clamped = this._clampDelay(ms);
+    if (clamped !== ms && this._opts.debug) {
+      console.log(
+        `[NativeSSE] Server sent Retry-After: ${header} (${ms}ms) — clamped to ${clamped}ms.`,
+      );
+    }
+    return clamped;
+  }
+
+  /**
+   * @param retryAfterMs  Delay the server asked for via `Retry-After`, already
+   *                      clamped. Takes precedence over `retry:` and the policy
+   *                      for this one reconnect.
+   */
+  private _scheduleReconnect(retryAfterMs: number | null = null): void {
     const s = this._sm.state;
     if (
       s === SSE_STATE.CLOSED ||
       s === SSE_STATE.FAILED ||
       s === SSE_STATE.PAUSED
     ) return;
+
+    // Some errors arrive while the connection is still up — a PARSE_ERROR is
+    // reported mid-stream. Without this the old socket kept streaming into a
+    // routing entry nobody reads until the server happened to close it.
+    this._releaseTransport();
 
     if (this._maxAttempts !== -1 && this._reconnectAttempts >= this._maxAttempts) {
       this._transition(SSE_STATE.FAILED);
@@ -973,25 +1157,37 @@ export class NativeSSE {
     this._metrics.reconnectCount += 1;
     this._transition(SSE_STATE.RECONNECTING);
 
+    // Jitter upward only (0–20%): coming back before the time the server
+    // named is exactly what it asked us not to do, but a fleet that all got
+    // the same value must not return in lockstep.
+    const retryAfterDelay = retryAfterMs === null
+      ? null
+      : Math.floor(retryAfterMs * (1 + Math.random() * 0.2));
+    if (retryAfterDelay !== null) this._notBefore = Date.now() + retryAfterDelay;
+
     if (this._networkBlocked) {
       if (this._opts.debug) console.log('[NativeSSE] Offline — will reconnect when network returns.');
       return;
     }
 
     const fromServer = this._serverRetryMs !== null;
-    const delay = fromServer
-      // ±20% jitter: a server-sent value is identical across the whole fleet,
-      // so scheduling it verbatim synchronises every client's reconnect.
-      ? Math.floor((this._serverRetryMs as number) * (0.8 + Math.random() * 0.4))
-      : computeDelay(this._policy, this._reconnectAttempts);
+    const delay = retryAfterDelay !== null
+      ? retryAfterDelay
+      : fromServer
+        // ±20% jitter: a server-sent value is identical across the whole fleet,
+        // so scheduling it verbatim synchronises every client's reconnect.
+        ? Math.floor((this._serverRetryMs as number) * (0.8 + Math.random() * 0.4))
+        : computeDelay(this._policy, this._reconnectAttempts);
     this._opts.onReconnectAttempt?.(this._reconnectAttempts, delay);
 
     if (this._opts.debug) {
       // Name where the delay came from. Reporting the configured policy while
       // actually using the server's `retry:` makes the policy look broken.
-      const source = fromServer
-        ? `server retry (${this._serverRetryMs}ms + jitter)`
-        : `${this._policy.type} policy`;
+      const source = retryAfterDelay !== null
+        ? `Retry-After (${retryAfterMs}ms + jitter)`
+        : fromServer
+          ? `server retry (${this._serverRetryMs}ms + jitter)`
+          : `${this._policy.type} policy`;
       console.log(
         `[NativeSSE] Reconnecting in ${delay}ms (attempt ${this._reconnectAttempts}` +
           (this._maxAttempts !== -1 ? `/${this._maxAttempts}` : '') +
@@ -999,6 +1195,11 @@ export class NativeSSE {
       );
     }
 
+    this._armReconnectTimer(delay);
+  }
+
+  private _armReconnectTimer(delay: number): void {
+    if (this._reconnectTimer !== null) clearTimeout(this._reconnectTimer);
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
       const cur = this._sm.state;
@@ -1027,6 +1228,14 @@ export class NativeSSE {
 
     this._networkBlocked = false;
     if (this._sm.state === SSE_STATE.RECONNECTING) {
+      // A server that sent Retry-After still gets its quiet period: the
+      // network coming back says nothing about the server being ready.
+      const wait = this._notBefore - Date.now();
+      if (wait > 0) {
+        if (this._opts.debug) console.log(`[NativeSSE] Network restored — waiting ${wait}ms for Retry-After.`);
+        this._armReconnectTimer(wait);
+        return;
+      }
       if (this._opts.debug) console.log('[NativeSSE] Network restored — reconnecting immediately.');
       this._doConnect();
     }
@@ -1107,6 +1316,24 @@ export class NativeSSE {
       clearTimeout(this._staleTimer);
       this._staleTimer = null;
     }
+  }
+
+  /**
+   * Drop the current connection attempt so nothing more arrives from it.
+   * Idempotent: disconnecting a stream the native side already ended is a
+   * no-op there.
+   */
+  private _releaseTransport(): void {
+    this._clearStaleTimer();
+    if (this._useFallback) {
+      this._xhr?.abort();
+      this._xhr = null;
+      this._fetchController?.abort();
+      this._fetchController = null;
+    } else if (this._streamId) {
+      NativeNativeSse?.disconnect(this._streamId);
+    }
+    this._parser?.reset();
   }
 
   private _cleanup(removeAll = false): void {

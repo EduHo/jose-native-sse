@@ -397,6 +397,12 @@ interface SseConnectOptions {
   respectServerRetry?: boolean;
   // Honour the server's `retry:` field. Always clamped and jittered — see
   // "Server-controlled reconnect delay" below. Default: true.
+  validateContentType?: boolean;
+  // Fail (no reconnect) when Content-Type is not text/event-stream, as the
+  // SSE spec requires. A missing header is accepted. Default: true.
+  respectRetryAfter?: boolean;
+  // Honour an HTTP `Retry-After` header on a 429/503 (any retryable HTTP
+  // error). Clamped, jittered upward only. Default: true.
   minReconnectDelayMs?: number;  // floor for any delay; default: 500
   maxReconnectDelayMs?: number;  // ceiling for any delay; default: 300 000 (5 min)
 
@@ -537,6 +543,45 @@ so scheduling it as-is synchronises the whole fleet onto one instant.
 Set `respectServerRetry: false` to ignore the field entirely and always use your
 own policy.
 
+#### Responses that stop the stream
+
+Two rules from the SSE spec, applied the same way on every transport:
+
+- **`204 No Content` means "stop reconnecting".** The stream moves to `failed`
+  with an `HTTP_ERROR` (status 204, `retryable: false`) and `onFatalError`
+  fires. Use it server-side to retire clients cleanly.
+- **A `Content-Type` other than `text/event-stream` fails the stream** with
+  `INVALID_CONTENT_TYPE`, without reconnecting and without parsing the body.
+  On mobile this is usually a captive portal, a login page or a proxy error
+  served with status 200. Parameters (`; charset=utf-8`) are fine, and a
+  response with no Content-Type at all is still accepted. For a server that
+  sends the wrong type and cannot be fixed, pass `validateContentType: false`.
+
+#### `Retry-After` on error responses
+
+When a retryable HTTP error (typically **429** or **503**) carries a
+`Retry-After` header, the next reconnect waits that long. Both forms are
+accepted: seconds (`Retry-After: 120`) and an HTTP-date. Every transport —
+native, fetch and XHR — reads it.
+
+- It **takes precedence** over `retry:` and the reconnect policy, for that one
+  attempt only. Later reconnects go back to the usual delay.
+- It is clamped to [`minReconnectDelayMs`, `maxReconnectDelayMs`], like `retry:`.
+- Jitter is **upward only** (0–20 %): reconnecting before the time the server
+  named is what it asked clients not to do.
+- The immediate reconnect normally made when the network comes back waits for
+  the remainder of the period too. An explicit `reconnect()` does not wait.
+- The delay is exposed as `error.retryAfterMs`, for a "retry in N s" message.
+- A fatal response (e.g. 404) ignores the header: there is no next attempt.
+
+```ts
+sse.onerror = (e) => {
+  if (e.retryAfterMs) showBanner(`Server busy — retrying in ${Math.ceil(e.retryAfterMs / 1000)}s`);
+};
+```
+
+Set `respectRetryAfter: false` to ignore the header.
+
 #### Network observer interface
 
 ```ts
@@ -624,10 +669,17 @@ SSE_STATE.FAILED       // 'failed'       — max retries exhausted; no further r
 
 ```ts
 sse.onopen = (e: SseOpenEvent) => {
-  // e.type   → 'open'
-  // e.origin → the stream URL
+  // e.type       → 'open'
+  // e.origin     → the stream URL
+  // e.statusCode → HTTP status of the response (2xx)
+  // e.headers    → response headers, names lowercased
+  console.log('request id', e.headers['x-request-id']);
 };
 ```
+
+Header names are lowercased on every transport, and a header sent more than
+once is joined with `", "`, so the same lookup works on iOS, Android, fetch and
+XHR. Fires again on every successful reconnect, with that response's headers.
 
 #### `onmessage` / `'message'`
 
@@ -651,6 +703,7 @@ sse.onerror = (e: SseErrorEvent) => {
   // e.statusCode → HTTP status (HTTP_ERROR only)
   // e.timestamp  → Date.now() at the time of error
   // e.retryable  → true if the library will reconnect automatically
+  // e.retryAfterMs → delay from the server's Retry-After header, when sent
 };
 ```
 
@@ -710,9 +763,10 @@ sse.addEventListener('update', (e: SseMessageEvent) => {
 ```ts
 type SseErrorCode =
   | 'NETWORK_ERROR'        // TCP / DNS failure — retryable
-  | 'HTTP_ERROR'           // Non-2xx status — fatal for 4xx, retryable for 5xx
+  | 'HTTP_ERROR'           // Non-2xx status, or 204 — fatal for 204 and 4xx (except 408/429), retryable for 5xx
   | 'TIMEOUT_ERROR'        // Request timed out or stale connection — retryable
-  | 'PARSE_ERROR'          // Line/event/id limit exceeded — retryable
+  | 'PARSE_ERROR'          // Line/event/id limit exceeded — reported, stream stays open
+  | 'INVALID_CONTENT_TYPE' // Response is not text/event-stream — fatal
   | 'INVALID_URL'          // URL could not be parsed — fatal
   | 'MAX_RETRIES_EXCEEDED' // Reconnect limit reached — fatal
   | 'ABORTED';             // Cancelled by pause() / close() — no reconnect
@@ -1323,7 +1377,7 @@ notices them.
 | `maxEventSize` | 4 MB | One event's accumulated `data:`. Without it, a server that never sends a blank line grows the buffer without limit. |
 | `maxIdLength` | 1024 | `id:`, which is echoed back in the `Last-Event-ID` header on every reconnect. |
 | `minReconnectDelayMs` | 500 | The floor on any reconnect delay, including one the server asked for via `retry:`. |
-| `maxReconnectDelayMs` | 5 min | The ceiling on the same. |
+| `maxReconnectDelayMs` | 5 min | The ceiling on the same, and on a `Retry-After` header. |
 | `xhrMaxBufferBytes` | 4 MB | How much the XHR fallback may accumulate in `responseText` before force-reconnecting to release it. |
 
 Beyond the configurable limits:

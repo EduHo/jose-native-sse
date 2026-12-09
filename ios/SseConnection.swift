@@ -9,6 +9,10 @@
 //    so a partial multi-byte sequence is held back until its remaining bytes
 //    arrive. Decoding each delivery in isolation would corrupt — or, with
 //    `String(data:encoding:)`, silently discard — any non-ASCII stream.
+//  • One URLSession for the whole process. Each connection is the delegate of
+//    its own task (`URLSessionTask.delegate`, iOS 15+), not of a session, so
+//    reconnects reuse the session's connection pool, TLS sessions and HTTP/2
+//    connections instead of building — and tearing down — a session each time.
 //  • Exposed to ObjC++ via @objcMembers so NativeSse.mm can use it directly.
 
 import Foundation
@@ -26,8 +30,8 @@ public final class SseConnectionSwift: NSObject {
     public var onOpen:  ((Int, [String: String]) -> Void)?
     /// Parameters: (decodedText, byteLength)
     public var onChunk: ((String, Int) -> Void)?
-    /// Parameters: (message, statusCode or -1, errorCode, isFatal)
-    public var onError: ((String, Int, String, Bool) -> Void)?
+    /// Parameters: (message, statusCode or -1, errorCode, isFatal, Retry-After header or nil)
+    public var onError: ((String, Int, String, Bool, String?) -> Void)?
     public var onClose: (() -> Void)?
 
     // MARK: Private configuration
@@ -38,9 +42,32 @@ public final class SseConnectionSwift: NSObject {
     private let body: String?
     private let timeoutMs: TimeInterval   // in ms; 0 = no timeout
 
+    // MARK: Shared session
+
+    /// Headers a redirect must not carry to another origin, and that URLSession
+    /// drops even on a same-origin redirect unless they are put back.
+    private static let credentialHeaders = ["Authorization", "Cookie", "Proxy-Authorization"]
+
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // `timeoutIntervalForRequest` is an inactivity timeout, and silence is
+        // normal on an SSE stream. Zombie detection belongs to the JS
+        // `staleTimeoutMs` option, which knows whether events are arriving.
+        cfg.timeoutIntervalForRequest  = .greatestFiniteMagnitude
+        cfg.timeoutIntervalForResource = .greatestFiniteMagnitude
+        // An SSE stream holds its HTTP/1.1 connection for as long as it lives.
+        // With the default per-host cap (4 on iOS), a fifth stream to the same
+        // host would queue until another one ended — possibly never.
+        cfg.httpMaximumConnectionsPerHost = 64
+        // No session delegate: every task carries its own (see `connect`).
+        // delegateQueue nil → one serial background queue for all callbacks,
+        // which is what keeps each connection's `pending` buffer single-threaded.
+        return URLSession(configuration: cfg, delegate: nil, delegateQueue: nil)
+    }()
+
     // MARK: Private networking state
 
-    private var session: URLSession?
     private var task: URLSessionDataTask?
 
     // NSLock rather than os_unfair_lock: taking `&_lock` on a stored property of
@@ -93,23 +120,18 @@ public final class SseConnectionSwift: NSObject {
         }
         request.cachePolicy = .reloadIgnoringLocalCacheData
 
-        let cfg = URLSessionConfiguration.default
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        // `timeoutIntervalForRequest` is an inactivity timeout, and silence is
-        // normal on an SSE stream. Zombie detection belongs to the JS
-        // `staleTimeoutMs` option, which knows whether events are arriving.
-        cfg.timeoutIntervalForRequest  = .greatestFiniteMagnitude
-        cfg.timeoutIntervalForResource = .greatestFiniteMagnitude
+        let newTask = Self.session.dataTask(with: request)
+        // The task retains its delegate until it completes, so this object
+        // lives exactly as long as the request does — no session to invalidate.
+        newTask.delegate = self
+        lock.lock(); task = newTask; lock.unlock()
 
-        // delegateQueue: nil → URLSession uses its own background serial queue.
-        session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-        task = session!.dataTask(with: request)
         if timeoutMs > 0 {
             // Approximate a connect timeout: URLSession has no dedicated one, so
             // bound how long the task may sit before a response arrives.
             scheduleConnectTimeout(seconds: timeoutMs / 1_000)
         }
-        task!.resume()
+        newTask.resume()
     }
 
     public func disconnect() {
@@ -117,16 +139,12 @@ public final class SseConnectionSwift: NSObject {
         _cancelled = true
         let timer = _connectTimer
         _connectTimer = nil
-        let s = session
         let t = task
-        session = nil
         task = nil
         lock.unlock()
 
         timer?.cancel()
         t?.cancel()
-        // Releases the session's strong reference to this delegate.
-        s?.invalidateAndCancel()
     }
 
     // MARK: Private helpers
@@ -144,8 +162,8 @@ public final class SseConnectionSwift: NSObject {
             let fire = !self._cancelled && !self._didOpen
             self.lock.unlock()
             guard fire else { return }
-            self.onError?("Connection timed out", -1, "TIMEOUT_ERROR", false)
-            self.teardown()
+            self.onError?("Connection timed out", -1, "TIMEOUT_ERROR", false, nil)
+            self.teardown(cancelTask: true)
         }
         lock.lock(); _connectTimer = item; lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
@@ -161,19 +179,23 @@ public final class SseConnectionSwift: NSObject {
         timer?.cancel()
     }
 
-    /// Release the session so it stops retaining this object as its delegate.
-    /// Safe to call more than once, from any queue.
-    private func teardown() {
+    /// Drop the task reference and the connect deadline. Safe to call more
+    /// than once, from any queue.
+    ///
+    /// - Parameter cancelTask: end a task that is still running (the connect
+    ///   deadline). Must be false once the task has completed: cancelling it
+    ///   from inside `didCompleteWithError` closes the connection instead of
+    ///   returning it to the pool, so nothing would ever be reused.
+    private func teardown(cancelTask: Bool) {
         lock.lock()
         let timer = _connectTimer
         _connectTimer = nil
-        let s = session
-        session = nil
+        let t = task
         task = nil
         lock.unlock()
 
         timer?.cancel()
-        s?.finishTasksAndInvalidate()
+        if cancelTask { t?.cancel() }
     }
 
     /**
@@ -238,14 +260,19 @@ extension SseConnectionSwift: URLSessionDataDelegate {
         guard !isCancelled else { completionHandler(.cancel); return }
         guard let http = response as? HTTPURLResponse else {
             completionHandler(.cancel)
-            onError?("Non-HTTP response", -1, "NETWORK_ERROR", true)
+            onError?("Non-HTTP response", -1, "NETWORK_ERROR", true, nil)
             return
         }
 
         let status = http.statusCode
         guard (200 ..< 300).contains(status) else {
             completionHandler(.cancel)
-            onError?("HTTP \(status)", status, "HTTP_ERROR", true)
+            // Same rule as JS `isFatalHttpStatus`: 4xx is permanent except
+            // 408/429; 5xx is transient and must be retried.
+            let isFatal = (400 ..< 500).contains(status) && status != 408 && status != 429
+            // Raw header; JS parses both the seconds and HTTP-date forms.
+            let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
+            onError?("HTTP \(status)", status, "HTTP_ERROR", isFatal, retryAfter)
             return
         }
 
@@ -272,7 +299,7 @@ extension SseConnectionSwift: URLSessionDataDelegate {
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        guard !isCancelled else { teardown(); return }
+        guard !isCancelled else { teardown(cancelTask: false); return }
 
         // Flush any trailing partial sequence so the server's last bytes are not
         // swallowed; the decoder substitutes for whatever is truncated.
@@ -282,18 +309,22 @@ extension SseConnectionSwift: URLSessionDataDelegate {
             if !text.isEmpty { onChunk?(text, 0) }
         }
 
-        defer { teardown() }
+        defer { teardown(cancelTask: false) }
 
         guard let err = error as NSError? else { onClose?(); return }
         if err.code == NSURLErrorCancelled { return }
         let code = err.code == NSURLErrorTimedOut ? "TIMEOUT_ERROR" : "NETWORK_ERROR"
-        onError?(err.localizedDescription, -1, code, false)
+        onError?(err.localizedDescription, -1, code, false, nil)
     }
 
     /**
      Redirects are followed, but credentials are not carried to a different
      origin: a server-chosen `Location` must not be able to harvest the
      Authorization header the caller set for the original host.
+
+     On a same-origin redirect they are put back: URLSession strips
+     Authorization from every redirected request, which turned a redirect as
+     harmless as a trailing slash into a 401 — on iOS only, since OkHttp keeps it.
      */
     public func urlSession(
         _ session: URLSession,
@@ -310,12 +341,20 @@ extension SseConnectionSwift: URLSessionDataDelegate {
             request.url?.port == url.port
 
         if sameOrigin {
-            completionHandler(request)
+            var restored = request
+            for name in Self.credentialHeaders
+            where restored.value(forHTTPHeaderField: name) == nil {
+                // Caller headers come from JS with arbitrary casing.
+                if let value = headers.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value {
+                    restored.setValue(value, forHTTPHeaderField: name)
+                }
+            }
+            completionHandler(restored)
             return
         }
 
         var stripped = request
-        for header in ["Authorization", "Cookie", "Proxy-Authorization"] {
+        for header in Self.credentialHeaders {
             stripped.setValue(nil, forHTTPHeaderField: header)
         }
         completionHandler(stripped)
